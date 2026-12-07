@@ -33,8 +33,8 @@ CACHE_TTL = 20
 MIN_SCORE = 7
 SAUDI_TZ = timezone(timedelta(hours=3))
 
-AUTO_SCAN_INTERVAL = "15min"
-AUTO_SCAN_DELAYS = (300, 300, 180)  # 5 دقائق، 5 دقائق، 3 دقائق ثم يتكرر
+AUTO_SCAN_INTERVAL = "5min"
+AUTO_SCAN_DELAY_SECONDS = 180  # كل 3 دقائق
 AUTO_SCAN_EXCLUDED = {"XAU/USD", "XAG/USD"}
 
 logging.basicConfig(
@@ -1219,7 +1219,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "🤖 بوت التحليل الصارم المطور\n"
         "الفحص اليدوي متاح عبر الأزرار، كما تم تفعيل البحث التلقائي "
-        "(فريم 15د، بدون الذهب والفضة) من 4:00 م إلى 12:30 ص بتوقيت السعودية.\n"
+        "(فريم 5د كل 3 دقائق، بدون الذهب والفضة) من 4:00 م إلى 12:30 ص بتوقيت السعودية.\n"
         "الإشارات احتمالية وليست ضمانًا للربح.\n\n"
         "الأوامر: /help",
         reply_markup=main_keyboard()
@@ -1236,8 +1236,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/backtest EUR/USD 1min — اختبار تاريخي تقريبي\n"
         "/compare EUR/USD 1.08500 — مقارنة السعر مع EO\n"
         "/timer ID — الوقت المتبقي للصفقة\n\n"
-        "البحث التلقائي يعمل يومياً من 4:00 م إلى 12:30 ص (فريم 15د، "
-        "بانتظار: 5د ثم 5د ثم 3د ويتكرر، باستثناء الذهب والفضة)."
+        "البحث التلقائي يعمل يومياً من 4:00 م إلى 12:30 ص (فريم 5د، "
+        "كل 3 دقائق، باستثناء الذهب والفضة)."
     )
 
 
@@ -1546,12 +1546,7 @@ def background_auto_scan_worker(application):
     asyncio.set_event_loop(loop)
 
     async def run_loop():
-        cycle_idx = 0
-
         while True:
-            wait_seconds = AUTO_SCAN_DELAYS[cycle_idx % len(AUTO_SCAN_DELAYS)]
-            cycle_idx += 1
-
             try:
                 now_sa = datetime.now(SAUDI_TZ)
                 global TARGET_CHAT_ID
@@ -1561,20 +1556,20 @@ def background_auto_scan_worker(application):
                 if is_within_auto_scan_window(now_sa) and chat_id:
                     auto_markets = get_auto_scan_markets()
                     logger.info(
-                        "بدء جولة البحث التلقائي (فريم 15د، عدد الأسواق=%d)...",
+                        "بدء جولة البحث التلقائي (فريم 5د، عدد الأسواق=%d)...",
                         len(auto_markets)
                     )
                     await execute_scan(
                         query_or_bot=application.bot,
                         markets=auto_markets,
                         intervals=(AUTO_SCAN_INTERVAL,),
-                        group_title="الفحص التلقائي (فريم 15د - بدون الذهب والفضة)",
+                        group_title="الفحص التلقائي (فريم 5د - بدون الذهب والفضة)",
                         chat_id=chat_id
                     )
             except Exception as e:
                 logger.error("خطأ في نظام البحث التلقائي: %s", e)
 
-            await asyncio.sleep(wait_seconds)
+            await asyncio.sleep(AUTO_SCAN_DELAY_SECONDS)
 
     loop.run_until_complete(run_loop())
 
@@ -2005,7 +2000,7 @@ def main():
     ).start()
 
     logger.info(
-        "Strict EO Signal Bot started with custom 15min auto-scanner (5m, 5m, 3m cycle; excludes XAU/USD and XAG/USD)."
+        "Strict EO Signal Bot started with 5min auto-scanner every 3m (excludes XAU/USD and XAG/USD)."
     )
 
     app.run_polling(
