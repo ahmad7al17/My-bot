@@ -33,11 +33,18 @@ CACHE_TTL = 20
 MIN_SCORE = 7
 SAUDI_TZ = timezone(timedelta(hours=3))
 
+AUTO_SCAN_INTERVAL = "15min"
+AUTO_SCAN_DELAYS = (300, 300, 180)  # 5 دقائق، 5 دقائق، 3 دقائق ثم يتكرر
+AUTO_SCAN_EXCLUDED = {"XAU/USD", "XAG/USD"}
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
 logger = logging.getLogger("EO_StrictBot")
+
+TARGET_CHAT_ID = None
+CHAT_ID_LOCK = threading.Lock()
 
 # =========================================================
 # 2) خادم Render
@@ -1128,11 +1135,11 @@ def main_keyboard():
         )],
 
         [InlineKeyboardButton(
-            "➕ 🔍 أزواج الين [1د–5د] | 3ص–12ظ",
+            "➕ 🔍 أزواج الين [1د–5د] | 8ص–12ظ و4م–8م",
             callback_data="SCAN5S"
         )],
         [InlineKeyboardButton(
-            "➕ ⭐ أزواج الين [10د–1س] | 3ص–12ظ",
+            "➕ ⭐ أزواج الين [10د–1س] | 8ص–12ظ و4م–8م",
             callback_data="SCAN5L"
         )],
 
@@ -1204,9 +1211,15 @@ def clock_keyboard(symbol, interval):
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global TARGET_CHAT_ID
+    chat_id = update.effective_chat.id
+    with CHAT_ID_LOCK:
+        TARGET_CHAT_ID = chat_id
+
     await update.effective_message.reply_text(
         "🤖 بوت التحليل الصارم المطور\n"
-        "الفحص يعمل يدويًا حسب اختيارك للأسواق والفريمات.\n"
+        "الفحص اليدوي متاح عبر الأزرار، كما تم تفعيل البحث التلقائي "
+        "(فريم 15د، بدون الذهب والفضة) من 4:00 م إلى 12:30 ص بتوقيت السعودية.\n"
         "الإشارات احتمالية وليست ضمانًا للربح.\n\n"
         "الأوامر: /help",
         reply_markup=main_keyboard()
@@ -1223,8 +1236,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/backtest EUR/USD 1min — اختبار تاريخي تقريبي\n"
         "/compare EUR/USD 1.08500 — مقارنة السعر مع EO\n"
         "/timer ID — الوقت المتبقي للصفقة\n\n"
-        "بعد دخولك اليدوي في EO اضغط «بدأت الصفقة الآن» "
-        "لبدء عداد الصفقة."
+        "البحث التلقائي يعمل يومياً من 4:00 م إلى 12:30 ص (فريم 15د، "
+        "بانتظار: 5د ثم 5د ثم 3د ويتكرر، باستثناء الذهب والفضة)."
     )
 
 
@@ -1363,20 +1376,22 @@ async def backtest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # =========================================================
-# 11) الفحص الجماعي
+# 11) الفحص الجماعي اليدوي والتلقائي
 # =========================================================
 
-async def execute_scan(query, markets, intervals, group_title):
-    interval_text = "، ".join(
-        INTERVAL_LABELS[x] for x in intervals
-    )
+async def execute_scan(query_or_bot, markets, intervals, group_title, chat_id=None):
+    is_automated = chat_id is not None
 
-    await query.edit_message_text(
-        f"🔍 بدأ الفحص الصارم\n\n"
-        f"المجموعة: {group_title}\n"
-        f"الفريمات: {interval_text}\n\n"
-        "⏳ يجري فحص الأسواق..."
-    )
+    if not is_automated:
+        interval_text = "، ".join(
+            INTERVAL_LABELS[x] for x in intervals
+        )
+        await query_or_bot.edit_message_text(
+            f"🔍 بدأ الفحص الصارم\n\n"
+            f"المجموعة: {group_title}\n"
+            f"الفريمات: {interval_text}\n\n"
+            "⏳ يجري فحص الأسواق..."
+        )
 
     found = []
     errors = 0
@@ -1412,8 +1427,9 @@ async def execute_scan(query, markets, intervals, group_title):
                     else "🔴 إشارة هبوط"
                 )
 
+                prefix = "🚨 (تلقائي) " if is_automated else ""
                 message = (
-                    f"{direction_text}\n"
+                    f"{prefix}{direction_text}\n"
                     f"السوق: {name}\n"
                     f"الفريم: {INTERVAL_LABELS[interval]}\n"
                     f"السعر: {res['price']:.8g}\n"
@@ -1448,55 +1464,133 @@ async def execute_scan(query, markets, intervals, group_title):
                     symbol, interval, e
                 )
 
-    summary = (
-        "🔎 انتهى الفحص الصارم\n\n"
-        f"المجموعة: {group_title}\n"
-        f"عدد الأسواق: {len(markets)}\n"
-        f"الفريمات: {interval_text}\n"
-        f"عدد الإشارات المقبولة: {len(found)}\n"
-        f"الأخطاء أو البيانات غير المتاحة: {errors}\n\n"
-    )
-
-    if found:
-        summary += (
-            "👇 ستجد تفاصيل كل إشارة في رسالة مستقلة "
-            "مع زر بدء عداد الصفقة."
+    if not is_automated:
+        interval_text = "، ".join(
+            INTERVAL_LABELS[x] for x in intervals
         )
+        summary = (
+            "🔎 انتهى الفحص الصارم\n\n"
+            f"المجموعة: {group_title}\n"
+            f"عدد الأسواق: {len(markets)}\n"
+            f"الفريمات: {interval_text}\n"
+            f"عدد الإشارات المقبولة: {len(found)}\n"
+            f"الأخطاء أو البيانات غير المتاحة: {errors}\n\n"
+        )
+
+        if found:
+            summary += (
+                "👇 ستجد تفاصيل كل إشارة في رسالة مستقلة "
+                "مع زر بدء عداد الصفقة."
+            )
+        else:
+            summary += (
+                "لم تظهر فرص اجتازت جميع شروط التحليل الصارم."
+            )
+
+        await query_or_bot.edit_message_text(
+            summary,
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "⬅️ الأسواق",
+                    callback_data="BACK"
+                )
+            ]])
+        )
+
+        for item in found:
+            try:
+                await query_or_bot.message.reply_text(
+                    item["message"],
+                    reply_markup=item["keyboard"]
+                )
+            except Exception as e:
+                logger.error(
+                    "Could not send signal message: %s", e
+                )
     else:
-        summary += (
-            "لم تظهر فرص اجتازت جميع شروط التحليل الصارم."
-        )
-
-    await query.edit_message_text(
-        summary,
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                "⬅️ الأسواق",
-                callback_data="BACK"
-            )
-        ]])
-    )
-
-    for item in found:
-        try:
-            await query.message.reply_text(
-                item["message"],
-                reply_markup=item["keyboard"]
-            )
-        except Exception as e:
-            logger.error(
-                "Could not send signal message: %s", e
-            )
+        for item in found:
+            try:
+                await query_or_bot.send_message(
+                    chat_id=chat_id,
+                    text=item["message"],
+                    reply_markup=item["keyboard"]
+                )
+            except Exception as e:
+                logger.error(
+                    "Could not send automated signal message: %s", e
+                )
 
 
 # =========================================================
-# 12) معالجة أزرار تيليجرام
+# 12) نظام الفحص التلقائي في الخلفية
+# =========================================================
+
+def is_within_auto_scan_window(now_sa):
+    current_hm = now_sa.strftime("%H:%M")
+    return ("16:00" <= current_hm <= "23:59") or ("00:00" <= current_hm <= "00:30")
+
+
+def get_auto_scan_markets():
+    markets = []
+    seen = set()
+    for name, symbol in MARKETS:
+        if symbol in AUTO_SCAN_EXCLUDED or symbol in seen:
+            continue
+        seen.add(symbol)
+        markets.append((name, symbol))
+    return markets
+
+
+def background_auto_scan_worker(application):
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    async def run_loop():
+        cycle_idx = 0
+
+        while True:
+            wait_seconds = AUTO_SCAN_DELAYS[cycle_idx % len(AUTO_SCAN_DELAYS)]
+            cycle_idx += 1
+
+            try:
+                now_sa = datetime.now(SAUDI_TZ)
+                global TARGET_CHAT_ID
+                with CHAT_ID_LOCK:
+                    chat_id = TARGET_CHAT_ID
+
+                if is_within_auto_scan_window(now_sa) and chat_id:
+                    auto_markets = get_auto_scan_markets()
+                    logger.info(
+                        "بدء جولة البحث التلقائي (فريم 15د، عدد الأسواق=%d)...",
+                        len(auto_markets)
+                    )
+                    await execute_scan(
+                        query_or_bot=application.bot,
+                        markets=auto_markets,
+                        intervals=(AUTO_SCAN_INTERVAL,),
+                        group_title="الفحص التلقائي (فريم 15د - بدون الذهب والفضة)",
+                        chat_id=chat_id
+                    )
+            except Exception as e:
+                logger.error("خطأ في نظام البحث التلقائي: %s", e)
+
+            await asyncio.sleep(wait_seconds)
+
+    loop.run_until_complete(run_loop())
+
+
+# =========================================================
+# 13) معالجة أزرار تيليجرام
 # =========================================================
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
+
+    global TARGET_CHAT_ID
+    with CHAT_ID_LOCK:
+        TARGET_CHAT_ID = query.message.chat_id
 
     if data == "BACK":
         await query.edit_message_text(
@@ -1814,7 +1908,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # =========================================================
-# 13) عداد انتهاء الصفقة
+# 14) عداد انتهاء الصفقة
 # =========================================================
 
 async def timer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1880,7 +1974,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 # =========================================================
-# 14) تشغيل البوت
+# 15) تشغيل البوت
 # =========================================================
 
 def main():
@@ -1904,8 +1998,14 @@ def main():
 
     app.add_error_handler(error_handler)
 
+    threading.Thread(
+        target=background_auto_scan_worker,
+        args=(app,),
+        daemon=True
+    ).start()
+
     logger.info(
-        "Strict EO Signal Bot started (manual scan mode with session-timed buttons)."
+        "Strict EO Signal Bot started with custom 15min auto-scanner (5m, 5m, 3m cycle; excludes XAU/USD and XAG/USD)."
     )
 
     app.run_polling(
