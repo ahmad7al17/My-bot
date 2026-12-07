@@ -133,55 +133,31 @@ SCAN_GROUPS = {
     ],
 }
 
-SHORT_INTERVALS = ("1min", "2min", "3min", "4min", "5min")
-LONG_INTERVALS = ("10min", "15min", "30min", "1h")
+SHORT_INTERVALS = ("1min", "5min")
+LONG_INTERVALS = ("5min", "15min")
 
 INTERVAL_LABELS = {
     "1min": "1د",
-    "2min": "2د",
-    "3min": "3د",
-    "4min": "4د",
     "5min": "5د",
-    "10min": "10د",
     "15min": "15د",
-    "30min": "30د",
-    "1h": "1 ساعة",
 }
 
 EXPIRIES = [
     ("دقيقة واحدة", "1min"),
-    ("دقيقتان", "2min"),
-    ("3 دقائق", "3min"),
-    ("4 دقائق", "4min"),
     ("5 دقائق", "5min"),
-    ("10 دقائق", "10min"),
     ("15 دقيقة", "15min"),
-    ("30 دقيقة", "30min"),
-    ("ساعة واحدة", "1h"),
 ]
 
 SECONDS = {
     "1min": 60,
-    "2min": 120,
-    "3min": 180,
-    "4min": 240,
     "5min": 300,
-    "10min": 600,
     "15min": 900,
-    "30min": 1800,
-    "1h": 3600,
 }
 
 SOURCE = {
     "1min": ("1min", 60, 1),
-    "2min": ("1min", 60, 2),
-    "3min": ("1min", 60, 3),
-    "4min": ("1min", 60, 4),
     "5min": ("5min", 300, 1),
-    "10min": ("5min", 300, 2),
     "15min": ("15min", 900, 1),
-    "30min": ("15min", 900, 2),
-    "1h": ("15min", 900, 4),
 }
 
 CACHE = {}
@@ -639,7 +615,6 @@ def analyze(symbol, interval):
 
     closes = [c["close"] for c in candles]
     current = candles[-1]
-    previous = candles[-2]
 
     e9 = ema(closes, 9)
     e21 = ema(closes, 21)
@@ -677,7 +652,7 @@ def analyze(symbol, interval):
     notes = []
     hard_blockers = []
 
-    # 1) الفريمات الأكبر (5د و15د)
+    # 1) الفريمات الكبرى (5د و15د)
     if t5 == "UP" and t15 == "UP":
         buy_pts += 3
         reasons_up.append("الفريمان 5د و15د صاعدان")
@@ -782,7 +757,6 @@ def analyze(symbol, interval):
     reasons = []
 
     if not hard_blockers:
-        # منع الدخول المعاكس للاتجاه العام الواضح على الفريمين الأكبر
         if net_up >= MIN_NET_SCORE and net_up > net_down and not (t5 == "DOWN" and t15 == "DOWN"):
             direction = "UP"
             net_score = net_up
@@ -906,18 +880,18 @@ def main_keyboard():
         rows.append(row)
 
     rows.extend([
-        [InlineKeyboardButton("🔍 رئيسية [1د–5د] | 4م–8م", callback_data="SCAN1S")],
-        [InlineKeyboardButton("🔍 سلع ومتقاطعات [1د–5د] | 4م–8م", callback_data="SCAN2S")],
-        [InlineKeyboardButton("🔍 رقمية [1د–5د] | 24/7", callback_data="SCAN3S")],
-        [InlineKeyboardButton("⭐ رئيسية [10د–1س] | 4م–8م", callback_data="SCAN1L")],
-        [InlineKeyboardButton("⭐ سلع ومتقاطعات [10د–1س] | 4م–8م", callback_data="SCAN2L")],
-        [InlineKeyboardButton("⭐ رقمية [10د–1س] | 24/7", callback_data="SCAN3L")],
-        [InlineKeyboardButton("➕ 🔍 دولار ويورو وباوند [1د–5د] | 4م–8م", callback_data="SCAN4S")],
-        [InlineKeyboardButton("➕ ⭐ دولار ويورو وباوند [10د–1س] | 4م–8م", callback_data="SCAN4L")],
-        [InlineKeyboardButton("➕ 🔍 أزواج الين [1د–5د] | 8ص–12ظ و4م–8م", callback_data="SCAN5S")],
-        [InlineKeyboardButton("➕ ⭐ أزواج الين [10د–1س] | 8ص–12ظ و4م–8م", callback_data="SCAN5L")],
-        [InlineKeyboardButton("➕ 🔍 الذهب والفضة [1د–5د] | 4م–8م", callback_data="SCAN6S")],
-        [InlineKeyboardButton("➕ ⭐ الذهب والفضة [10د–1س] | 4م–8م", callback_data="SCAN6L")],
+        [InlineKeyboardButton("🔍 رئيسية [1د و5د] | 4م–8م", callback_data="SCAN1S")],
+        [InlineKeyboardButton("🔍 سلع ومتقاطعات [1د و5د] | 4م–8م", callback_data="SCAN2S")],
+        [InlineKeyboardButton("🔍 رقمية [1د و5د] | 24/7", callback_data="SCAN3S")],
+        [InlineKeyboardButton("⭐ رئيسية [5د و15د] | 4م–8م", callback_data="SCAN1L")],
+        [InlineKeyboardButton("⭐ سلع ومتقاطعات [5د و15د] | 4م–8م", callback_data="SCAN2L")],
+        [InlineKeyboardButton("⭐ رقمية [5د و15د] | 24/7", callback_data="SCAN3L")],
+        [InlineKeyboardButton("➕ 🔍 دولار ويورو وباوند [1د و5د] | 4م–8م", callback_data="SCAN4S")],
+        [InlineKeyboardButton("➕ ⭐ دولار ويورو وباوند [5د و15د] | 4م–8م", callback_data="SCAN4L")],
+        [InlineKeyboardButton("➕ 🔍 أزواج الين [1د و5د] | 8ص–12ظ و4م–8م", callback_data="SCAN5S")],
+        [InlineKeyboardButton("➕ ⭐ أزواج الين [5د و15د] | 8ص–12ظ و4م–8م", callback_data="SCAN5L")],
+        [InlineKeyboardButton("➕ 🔍 الذهب والفضة [1د و5د] | 4م–8م", callback_data="SCAN6S")],
+        [InlineKeyboardButton("➕ ⭐ الذهب والفضة [5د و15د] | 4م–8م", callback_data="SCAN6L")],
         [InlineKeyboardButton("📊 الإحصائيات", callback_data="STATS")],
     ])
 
@@ -958,8 +932,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     register_chat(update.effective_chat.id)
     await update.effective_message.reply_text(
         "🤖 بوت التحليل المطور (سلاسة + دقة)\n"
-        "تم تطوير محرك النقاط لالتقاط الفرص الواضحة دون حجبها بسبب ملاحظات ثانوية، "
-        "مع الحفاظ على الانضباط وتجنب الإشارات المعاكسة للاتجاه.\n"
+        "الفريمات الصغرى: 1د و5د | الفريمات الكبرى: 5د و15د.\n"
         "البحث التلقائي يعمل على فريم 5د (بدون الذهب والفضة) من 4:00 م إلى 12:30 ص بتوقيت السعودية.\n\n"
         "الأوامر: /help",
         reply_markup=main_keyboard()
@@ -976,8 +949,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/backtest EUR/USD 1min — اختبار تاريخي تقريبي\n"
         "/compare EUR/USD 1.08500 — مقارنة السعر مع EO\n"
         "/timer ID — الوقت المتبقي للصفقة\n\n"
-        "البحث التلقائي يعمل يومياً من 4:00 م إلى 12:30 ص (فريم 5د، "
-        "متزامن مع دورة الشموع، باستثناء الذهب والفضة)."
+        "الفريمات المتاحة: 1min, 5min, 15min."
     )
 
 
@@ -1053,7 +1025,7 @@ async def backtest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     symbol = context.args[0].upper()
     interval = context.args[1]
     if interval not in SECONDS:
-        await update.effective_message.reply_text("الفريم غير مدعوم.")
+        await update.effective_message.reply_text("الفريم غير مدعوم. المتاح: 1min, 5min, 15min.")
         return
 
     await update.effective_message.reply_text("⏳ جاري الاختبار التاريخي...")
@@ -1200,7 +1172,6 @@ def seconds_until_next_5min_close(now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
     sec = SECONDS[AUTO_SCAN_INTERVAL]
     next_close = (int(now_ts // sec) + 1) * sec
-    # ننتظر 4 ثوانٍ بعد الإغلاق لضمان اكتمال بيانات الشمعة الجديدة
     wait = (next_close + 4) - now_ts
     return max(5, wait)
 
@@ -1293,18 +1264,18 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     scan_config = {
-        "SCAN1S": (SCAN_GROUPS["MAIN"], SHORT_INTERVALS, "العملات الرئيسية - الفريمات القصيرة"),
-        "SCAN2S": (SCAN_GROUPS["COMMODITIES"], SHORT_INTERVALS, "السلع والمتقاطعات - الفريمات القصيرة"),
-        "SCAN3S": (SCAN_GROUPS["DIGITAL"], SHORT_INTERVALS, "العملات الرقمية - الفريمات القصيرة"),
-        "SCAN1L": (SCAN_GROUPS["MAIN"], LONG_INTERVALS, "العملات الرئيسية - الفريمات الطويلة"),
-        "SCAN2L": (SCAN_GROUPS["COMMODITIES"], LONG_INTERVALS, "السلع والمتقاطعات - الفريمات الطويلة"),
-        "SCAN3L": (SCAN_GROUPS["DIGITAL"], LONG_INTERVALS, "العملات الرقمية - الفريمات الطويلة"),
-        "SCAN4S": (SCAN_GROUPS["USD_EUR_GBP"], SHORT_INTERVALS, "الدولار واليورو والباوند - الفريمات القصيرة"),
-        "SCAN4L": (SCAN_GROUPS["USD_EUR_GBP"], LONG_INTERVALS, "الدولار واليورو والباوند - الفريمات الطويلة"),
-        "SCAN5S": (SCAN_GROUPS["JPY_PAIRS"], SHORT_INTERVALS, "أزواج الين - الفريمات القصيرة"),
-        "SCAN5L": (SCAN_GROUPS["JPY_PAIRS"], LONG_INTERVALS, "أزواج الين - الفريمات الطويلة"),
-        "SCAN6S": (SCAN_GROUPS["GOLD_SILVER"], SHORT_INTERVALS, "الذهب والفضة - الفريمات القصيرة"),
-        "SCAN6L": (SCAN_GROUPS["GOLD_SILVER"], LONG_INTERVALS, "الذهب والفضة - الفريمات الطويلة"),
+        "SCAN1S": (SCAN_GROUPS["MAIN"], SHORT_INTERVALS, "العملات الرئيسية [1د و5د]"),
+        "SCAN2S": (SCAN_GROUPS["COMMODITIES"], SHORT_INTERVALS, "السلع والمتقاطعات [1د و5د]"),
+        "SCAN3S": (SCAN_GROUPS["DIGITAL"], SHORT_INTERVALS, "العملات الرقمية [1د و5د]"),
+        "SCAN1L": (SCAN_GROUPS["MAIN"], LONG_INTERVALS, "العملات الرئيسية [5د و15د]"),
+        "SCAN2L": (SCAN_GROUPS["COMMODITIES"], LONG_INTERVALS, "السلع والمتقاطعات [5د و15د]"),
+        "SCAN3L": (SCAN_GROUPS["DIGITAL"], LONG_INTERVALS, "العملات الرقمية [5د و15د]"),
+        "SCAN4S": (SCAN_GROUPS["USD_EUR_GBP"], SHORT_INTERVALS, "الدولار واليورو والباوند [1د و5د]"),
+        "SCAN4L": (SCAN_GROUPS["USD_EUR_GBP"], LONG_INTERVALS, "الدولار واليورو والباوند [5د و15د]"),
+        "SCAN5S": (SCAN_GROUPS["JPY_PAIRS"], SHORT_INTERVALS, "أزواج الين [1د و5د]"),
+        "SCAN5L": (SCAN_GROUPS["JPY_PAIRS"], LONG_INTERVALS, "أزواج الين [5د و15د]"),
+        "SCAN6S": (SCAN_GROUPS["GOLD_SILVER"], SHORT_INTERVALS, "الذهب والفضة [1د و5د]"),
+        "SCAN6L": (SCAN_GROUPS["GOLD_SILVER"], LONG_INTERVALS, "الذهب والفضة [5د و15د]"),
     }
 
     if data in scan_config:
