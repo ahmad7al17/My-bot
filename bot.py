@@ -33,8 +33,9 @@ CACHE_TTL = 25
 SAUDI_TZ = timezone(timedelta(hours=3))
 
 # حد التوافق الفني من 100، وليس احتمال ربح.
-MIN_ALIGNMENT_SCORE = 68
-MIN_SCORE_GAP = 12
+MIN_ALIGNMENT_SCORE = 62
+MIN_SCORE_GAP = 10
+MIN_DIRECTION_CONFIRMATIONS = 3
 
 logging.basicConfig(
     level=logging.INFO,
@@ -878,11 +879,39 @@ def analyze(symbol, interval):
         buy -= 5
         notes.append("ضغط لحظي هابط مقابل إشارة الشراء")
 
-    # 11. Higher-timeframe veto: do not trade against aligned 5m+15m trend.
-    if t5 == "DOWN" and t15 == "DOWN":
-        blockers.append("الفريمان 5د و15د هابطان: منع الشراء عكس الاتجاه")
-    if t5 == "UP" and t15 == "UP":
-        blockers.append("الفريمان 5د و15د صاعدان: منع البيع عكس الاتجاه")
+    # 11. Flexible multi-timeframe filter.
+    # A strong reversal setup may trade against the higher-timeframe trend,
+    # but it must have several independent confirmations.
+    buy_confirmations = sum([
+        t1 == "UP", t5 == "UP", t15 == "UP",
+        e9[-1] > e21[-1] if e9[-1] is not None and e21[-1] is not None else False,
+        r > r_previous and 48 <= r <= 72,
+        macd_hist > 0,
+        dx >= 18 and plus_di > minus_di,
+        patterns["bullish"], divergence == "BULLISH", near_support
+    ])
+    sell_confirmations = sum([
+        t1 == "DOWN", t5 == "DOWN", t15 == "DOWN",
+        e9[-1] < e21[-1] if e9[-1] is not None and e21[-1] is not None else False,
+        r < r_previous and 28 <= r <= 52,
+        macd_hist < 0,
+        dx >= 18 and minus_di > plus_di,
+        patterns["bearish"], divergence == "BEARISH", near_resistance
+    ])
+
+    bullish_reversal = (
+        (patterns["bullish"] and dx >= 18 and plus_di > minus_di)
+        or (divergence == "BULLISH" and patterns["bullish"])
+    )
+    bearish_reversal = (
+        (patterns["bearish"] and dx >= 18 and minus_di > plus_di)
+        or (divergence == "BEARISH" and patterns["bearish"])
+    )
+
+    if t5 == "DOWN" and t15 == "DOWN" and not bullish_reversal:
+        blockers.append("الفريمان 5د و15د هابطان ولا توجد أدلة انعكاس صاعدة كافية")
+    if t5 == "UP" and t15 == "UP" and not bearish_reversal:
+        blockers.append("الفريمان 5د و15د صاعدان ولا توجد أدلة انعكاس هابطة كافية")
 
     # 12. Conflicting candle signals.
     if patterns["bullish"] and patterns["bearish"]:
@@ -902,14 +931,14 @@ def analyze(symbol, interval):
         if (
             buy >= MIN_ALIGNMENT_SCORE
             and buy - sell >= MIN_SCORE_GAP
-            and up_count >= 2
+            and buy_confirmations >= MIN_DIRECTION_CONFIRMATIONS
             and not near_resistance
         ):
             direction, score, reasons = "UP", buy, reasons_up
         elif (
             sell >= MIN_ALIGNMENT_SCORE
             and sell - buy >= MIN_SCORE_GAP
-            and down_count >= 2
+            and sell_confirmations >= MIN_DIRECTION_CONFIRMATIONS
             and not near_support
         ):
             direction, score, reasons = "DOWN", sell, reasons_down
@@ -940,6 +969,8 @@ def analyze(symbol, interval):
         "patterns": patterns["patterns"],
         "buy_score": buy,
         "sell_score": sell,
+        "buy_confirmations": buy_confirmations,
+        "sell_confirmations": sell_confirmations,
         "score": score,
         "quality": quality_label(score) if direction != "WAIT" else "—",
         "reasons": reasons,
@@ -1132,6 +1163,7 @@ def wait_message(symbol, interval, res):
         f"MACD histogram: {res['macd_hist']:.8g}\n"
         f"توافق الشراء: {res['buy_score']}/100\n"
         f"توافق البيع: {res['sell_score']}/100\n"
+        f"تأكيدات الشراء: {res['buy_confirmations']} | تأكيدات البيع: {res['sell_confirmations']}\n"
         f"الدعم: {res['support'] if res['support'] is not None else 'غير محدد'}\n"
         f"المقاومة: {res['resistance'] if res['resistance'] is not None else 'غير محددة'}\n\n"
         f"أسباب الانتظار:\n{reasons}\n\n"
