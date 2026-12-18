@@ -29,7 +29,8 @@ if not API_KEY:
 
 BASE_URL = "https://api.twelvedata.com"
 DB_PATH = os.getenv("DB_PATH", "trading_signals.db")
-CACHE_TTL = 25
+CACHE_TTL = 45
+PRICE_CACHE_TTL = 15
 MIN_NET_SCORE = 6        # الحد الأدنى لصافي النقاط بعد الخصومات
 QUICK_VALIDITY_SEC = 60
 SAUDI_TZ = timezone(timedelta(hours=3))
@@ -87,12 +88,15 @@ MARKETS = [
     ("Solana", "SOL/USD"),
 ]
 
-FX_ONLY_MARKETS = [
+QUICK_FX_GROUP_1 = [
     ("EUR/USD", "EUR/USD"),
     ("GBP/USD", "GBP/USD"),
     ("USD/JPY", "USD/JPY"),
     ("AUD/USD", "AUD/USD"),
     ("USD/CAD", "USD/CAD"),
+]
+
+QUICK_FX_GROUP_2 = [
     ("USD/CHF", "USD/CHF"),
     ("NZD/USD", "NZD/USD"),
     ("EUR/GBP", "EUR/GBP"),
@@ -325,7 +329,7 @@ def get_price(symbol):
 
     with CACHE_LOCK:
         cached = CACHE.get(cache_key)
-        if cached and now - cached["time"] < 8:
+        if cached and now - cached["time"] < PRICE_CACHE_TTL:
             return cached["price"]
 
     data = api_get("price", {"symbol": symbol})
@@ -921,7 +925,10 @@ def main_keyboard():
         rows.append(row)
 
     rows.extend([
-        [InlineKeyboardButton("⚡ فحص سريع (30ث / 45ث) | أقصى 2", callback_data="SCAN_QUICK_FX")],
+        [
+            InlineKeyboardButton("⚡ سريع 1 (30ث/45ث) | 5", callback_data="SCAN_QUICK_FX_1"),
+            InlineKeyboardButton("⚡ سريع 2 (30ث/45ث) | 5", callback_data="SCAN_QUICK_FX_2"),
+        ],
         [InlineKeyboardButton("🔍 رئيسية [1د و5د] | 4م–8م", callback_data="SCAN1S")],
         [InlineKeyboardButton("🔍 سلع ومتقاطعات [1د و5د] | 4م–8م", callback_data="SCAN2S")],
         [InlineKeyboardButton("🔍 رقمية [1د و5د] | 24/7", callback_data="SCAN3S")],
@@ -967,7 +974,7 @@ def clock_keyboard(symbol, interval):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "🤖 بوت التحليل المطور (فحص يدوي)\n"
-        "⚡ فحص سريع (30ث / 45ث) للعملات والمتقاطعات — أقصى صفقتين.\n"
+        "⚡ سريع 1 و2 (30ث / 45ث) — 5 أزواج لكل زر، أقصى صفقتين.\n"
         "الفريمات الصغرى: 1د و5د | الفريمات الكبرى: 5د و15د.\n\n"
         "الأوامر: /help",
         reply_markup=main_keyboard()
@@ -1078,13 +1085,13 @@ async def backtest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(f"تعذر الاختبار: {str(e)[:250]}")
 
 # =========================================================
-# 11) الفحص الجماعي اليدوي + فحص 30ث/45ث (أقصى 2)
+# 11) الفحص الجماعي اليدوي + فحص 30ث/45ث (مجموعتان × 5 أزواج)
 # =========================================================
 
-async def execute_quick_scan(query):
+async def execute_quick_scan(query, markets, group_title):
     await query.edit_message_text(
-        "⚡ بدأ الفحص السريع (30ث / 45ث)\n\n"
-        "النطاق: العملات والمتقاطعات فقط (بدون الذهب والفضة والرقمية)\n"
+        f"⚡ بدأ {group_title} (30ث / 45ث)\n\n"
+        "النطاق: 5 أزواج عملات/متقاطعات (بدون الذهب والفضة والرقمية)\n"
         "الحد الأقصى للإرسال: أفضل صفقتين\n"
         "⏳ يجري جمع وترتيب الفرص..."
     )
@@ -1092,7 +1099,7 @@ async def execute_quick_scan(query):
     candidates = []
     errors = 0
 
-    for name, symbol in FX_ONLY_MARKETS:
+    for name, symbol in markets:
         for interval in ("1min", "5min"):
             try:
                 res = await asyncio.to_thread(analyze, symbol, interval, False)
@@ -1153,8 +1160,8 @@ async def execute_quick_scan(query):
         sent_items.append((msg, signal_keyboard(sid, symbol, interval)))
 
     summary = (
-        "⚡ انتهى الفحص السريع (30ث / 45ث)\n\n"
-        f"الأزواج المفحوصة: {len(FX_ONLY_MARKETS)}\n"
+        f"⚡ انتهى {group_title} (30ث / 45ث)\n\n"
+        f"الأزواج المفحوصة: {len(markets)}\n"
         f"الفرص المؤهلة: {len(candidates)}\n"
         f"المرسلة فعلياً: {len(sent_items)} (أقصى 2)\n"
         f"الأخطاء أو البيانات غير المتاحة: {errors}\n\n"
@@ -1273,8 +1280,12 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("اختر السوق:", reply_markup=main_keyboard())
         return
 
-    if data == "SCAN_QUICK_FX":
-        await execute_quick_scan(query)
+    if data == "SCAN_QUICK_FX_1":
+        await execute_quick_scan(query, QUICK_FX_GROUP_1, "الفحص السريع 1")
+        return
+
+    if data == "SCAN_QUICK_FX_2":
+        await execute_quick_scan(query, QUICK_FX_GROUP_2, "الفحص السريع 2")
         return
 
     if data.startswith("CLOCK|"):
