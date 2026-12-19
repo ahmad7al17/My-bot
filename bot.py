@@ -32,8 +32,6 @@ DB_PATH = os.getenv("DB_PATH", "trading_signals.db")
 CACHE_TTL = 45
 PRICE_CACHE_TTL = 15
 QUICK_VALIDITY_SEC = 60
-QUICK_MAX_ELAPSED_RATIO = 0.75
-QUICK_MAX_LIVE_DIFF_ATR = 0.35
 SAUDI_TZ = timezone(timedelta(hours=3))
 
 STRATEGY_PROFILES = {
@@ -120,6 +118,19 @@ MARKETS = [
     ("Solana", "SOL/USD"),
 ]
 
+FX_ONLY_MARKETS = [
+    ("EUR/USD", "EUR/USD"),
+    ("GBP/USD", "GBP/USD"),
+    ("USD/JPY", "USD/JPY"),
+    ("AUD/USD", "AUD/USD"),
+    ("USD/CAD", "USD/CAD"),
+    ("USD/CHF", "USD/CHF"),
+    ("NZD/USD", "NZD/USD"),
+    ("EUR/GBP", "EUR/GBP"),
+    ("EUR/JPY", "EUR/JPY"),
+    ("GBP/JPY", "GBP/JPY"),
+]
+
 QUICK_FX_GROUP_1 = [
     ("EUR/USD", "EUR/USD"),
     ("GBP/USD", "GBP/USD"),
@@ -137,15 +148,7 @@ QUICK_FX_GROUP_2 = [
 ]
 
 SCAN_GROUPS = {
-    "MAIN": [
-        ("EUR/USD", "EUR/USD"),
-        ("GBP/USD", "GBP/USD"),
-        ("USD/JPY", "USD/JPY"),
-        ("AUD/USD", "AUD/USD"),
-        ("USD/CAD", "USD/CAD"),
-        ("USD/CHF", "USD/CHF"),
-        ("NZD/USD", "NZD/USD"),
-    ],
+    "MAIN": FX_ONLY_MARKETS[:7],
     "COMMODITIES": [
         ("EUR/GBP", "EUR/GBP"),
         ("EUR/JPY", "EUR/JPY"),
@@ -344,7 +347,7 @@ def api_get(endpoint, params):
         LAST_API_CALL = time.time()
 
     if response.status_code == 429:
-        raise ValueError("تجاوز حد طلبات Twelve Data؛ انتظر قليلاً ثم أعد المحاولة.")
+        raise ValueError("تجاوز حد طلبات Twelve Data (429)؛ انتظر قليلاً.")
 
     response.raise_for_status()
     data = response.json()
@@ -645,7 +648,7 @@ def trend_direction(candles):
     return "NEUTRAL"
 
 # =========================================================
-# 8) محرك التحليل المزدوج + ترشيح 30ث/45ث المطوّر
+# 8) محرك التحليل المزدوج + ترشيح 30ث / 45ث
 # =========================================================
 
 def get_profile(interval):
@@ -677,23 +680,11 @@ def pick_quick_expiry_and_tolerance(current_candle, atr_val, live_price, adx_val
     impulsive = (rng > atr_val * 1.15) or (adx_val >= 28)
     expiry_key = "30s" if impulsive else "45s"
     expiry_label, expiry_sec = QUICK_EXPIRIES[expiry_key]
-    max_slippage = max(atr_val * 0.25, live_price * 0.00009)
+    max_slippage = max(atr_val * 0.35, live_price * 0.00012)
     return expiry_key, expiry_label, expiry_sec, max_slippage
 
 
-def quick_rank_key(item):
-    res = item["res"]
-    rsi_target = 58.5 if res["direction"] == "UP" else 41.5
-    rsi_balance_penalty = abs(res["rsi"] - rsi_target)
-    return (
-        res["score"],
-        -len(res["notes"]),
-        -abs(res["live_diff_atr"]),
-        -rsi_balance_penalty,
-    )
-
-
-def analyze(symbol, interval, include_15m=True, quick_mode=False):
+def analyze(symbol, interval, include_15m=True):
     profile = get_profile(interval)
     min_score = profile["min_score"]
 
@@ -865,23 +856,18 @@ def analyze(symbol, interval, include_15m=True, quick_mode=False):
     # 8) السعر اللحظي وموقعه من إغلاق الشمعة
     live_price = get_price(symbol)
     live_diff_atr = (live_price - current["close"]) / a
-    max_live_diff = QUICK_MAX_LIVE_DIFF_ATR if quick_mode else profile["max_live_diff_atr"]
 
-    if abs(live_diff_atr) > max_live_diff:
-        hard_blockers.append("السعر اللحظي ابتعد عن إغلاق الشمعة أكثر من المسموح")
-    elif live_diff_atr < (-0.20 if quick_mode else -0.30):
+    if abs(live_diff_atr) > profile["max_live_diff_atr"]:
+        hard_blockers.append("السعر اللحظي ابتعد كثيراً عن إغلاق الشمعة")
+    elif live_diff_atr < -0.30:
         buy_penalties += 1
         notes.append("تراجع لحظي مقابل الصعود")
-    elif live_diff_atr > (0.20 if quick_mode else 0.30):
+    elif live_diff_atr > 0.30:
         sell_penalties += 1
         notes.append("ارتداد لحظي مقابل الهبوط")
 
-    # 9) توقيت الشمعة ومنع الدخول المتأخر
     candle_start, elapsed, remaining = candle_clock(interval)
-    elapsed_ratio = elapsed / SECONDS[interval]
-    if quick_mode and elapsed_ratio >= QUICK_MAX_ELAPSED_RATIO:
-        hard_blockers.append("الشمعة متقدمة جداً؛ يُمنع الدخول المتأخر في الفحص السريع")
-    elif elapsed_ratio > 0.85:
+    if elapsed > SECONDS[interval] * 0.85:
         buy_penalties += 1
         sell_penalties += 1
         notes.append("الشمعة الحالية تقترب من الإغلاق")
@@ -1229,7 +1215,7 @@ async def execute_quick_scan(query, markets, group_title):
     for name, symbol in markets:
         for interval in ("1min", "5min"):
             try:
-                res = await asyncio.to_thread(analyze, symbol, interval, False, True)
+                res = await asyncio.to_thread(analyze, symbol, interval, False)
                 if res["direction"] not in ("UP", "DOWN"):
                     continue
 
@@ -1238,12 +1224,13 @@ async def execute_quick_scan(query, markets, group_title):
                     "symbol": symbol,
                     "interval": interval,
                     "res": res,
+                    "rank_key": (res["score"], -abs(res["live_diff_atr"])),
                 })
             except Exception as e:
                 errors += 1
                 logger.warning("Quick scan failed %s %s: %s", symbol, interval, e)
 
-    candidates.sort(key=quick_rank_key, reverse=True)
+    candidates.sort(key=lambda x: x["rank_key"], reverse=True)
     top_two = candidates[:2]
 
     now_sa = datetime.now(SAUDI_TZ).strftime("%H:%M:%S")
@@ -1276,7 +1263,6 @@ async def execute_quick_scan(query, markets, group_title):
             f"مرجع التحليل: {INTERVAL_LABELS[interval]} | فريم 5د: {res['trend5']}\n"
             f"جودة الفرصة: {res['quality']} ({res['score']} نقاط)\n"
             f"السعر المرجعي: {res['price']:.8g}\n"
-            f"انحراف السعر: {res['live_diff_atr']:+.2f} ATR\n"
             f"الحد الأقصى للانحراف المسموح: ±{res['max_slippage']:.8g}\n"
             f"صلاحية الدخول: حتى {QUICK_VALIDITY_SEC} ثانية من {now_sa} (السعودية)\n"
             f"RSI: {res['rsi']:.1f} | ADX: {res['adx']:.1f}"
@@ -1286,18 +1272,13 @@ async def execute_quick_scan(query, markets, group_title):
         )
         sent_items.append((msg, signal_keyboard(sid, symbol, interval)))
 
-    limit_note = " (أقصى 2)" if len(sent_items) == 2 else ""
     summary = (
         f"⚡ انتهى {group_title} (30ث / 45ث)\n\n"
         f"الأزواج المفحوصة: {len(markets)}\n"
         f"الفرص المؤهلة: {len(candidates)}\n"
-        f"المرسلة فعلياً: {len(sent_items)}{limit_note}\n"
+        f"المرسلة فعلياً: {len(sent_items)} (أقصى 2)\n"
         f"الأخطاء أو البيانات غير المتاحة: {errors}\n\n"
-        + (
-            "👇 أفضل فرصة جاهزة للمراجعة."
-            if len(sent_items) == 1
-            else ("👇 أفضل فرصتين جاهزتين للمراجعة." if sent_items else "لا توجد فرص تحقق شروط الدقة والانحراف حالياً.")
-        )
+        + ("👇 أفضل فرصتين جاهزتين للمراجعة." if sent_items else "لا توجد فرصتان تحققان شروط الدقة والانحراف حالياً.")
     )
 
     await query.edit_message_text(
@@ -1329,7 +1310,7 @@ async def execute_scan(query, markets, intervals, group_title):
     for name, symbol in markets:
         for interval in intervals:
             try:
-                res = await asyncio.to_thread(analyze, symbol, interval, True, False)
+                res = await asyncio.to_thread(analyze, symbol, interval, True)
                 if res["direction"] not in ("UP", "DOWN"):
                     continue
 
@@ -1526,7 +1507,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text("⏳ يجري تحليل الشموع المكتملة...")
 
     try:
-        res = await asyncio.to_thread(analyze, symbol, interval, True, False)
+        res = await asyncio.to_thread(analyze, symbol, interval, True)
         start_dt = datetime.fromtimestamp(res["candle_start"], timezone.utc).strftime("%H:%M:%S UTC")
 
         if res["direction"] == "WAIT":
