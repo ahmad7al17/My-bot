@@ -31,15 +31,45 @@ BASE_URL = "https://api.twelvedata.com"
 DB_PATH = os.getenv("DB_PATH", "trading_signals.db")
 CACHE_TTL = 45
 PRICE_CACHE_TTL = 15
-MIN_NET_SCORE = 6        # الحد الأدنى لصافي النقاط بعد الخصومات
 QUICK_VALIDITY_SEC = 60
 SAUDI_TZ = timezone(timedelta(hours=3))
+
+STRATEGY_PROFILES = {
+    "SCALP": {
+        "name": "⚡ سكالبينج",
+        "min_score": 7,
+        "w_mtf_align": 2,
+        "w_mtf_single": 1,
+        "w_ema": 1,
+        "w_rsi": 2,
+        "w_adx": 1,
+        "w_candle": 3,
+        "max_live_diff_atr": 0.50,
+        "max_ext_ema9_atr": 1.05,
+        "block_opposite_15m": True,
+        "require_15m_align": False,
+    },
+    "TREND": {
+        "name": "🧭 اتجاه",
+        "min_score": 7,
+        "w_mtf_align": 4,
+        "w_mtf_single": 2,
+        "w_ema": 3,
+        "w_rsi": 2,
+        "w_adx": 2,
+        "w_candle": 2,
+        "max_live_diff_atr": 0.70,
+        "max_ext_ema9_atr": 1.35,
+        "block_opposite_15m": True,
+        "require_15m_align": True,
+    },
+}
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
-logger = logging.getLogger("EO_SmartBot")
+logger = logging.getLogger("EO_DualProfileBot")
 
 # =========================================================
 # 2) خادم Render
@@ -47,7 +77,7 @@ logger = logging.getLogger("EO_SmartBot")
 
 class SimpleHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        body = b"EO Smart Signal Bot is running."
+        body = b"EO Dual-Profile Signal Bot is running."
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -88,6 +118,19 @@ MARKETS = [
     ("Solana", "SOL/USD"),
 ]
 
+FX_ONLY_MARKETS = [
+    ("EUR/USD", "EUR/USD"),
+    ("GBP/USD", "GBP/USD"),
+    ("USD/JPY", "USD/JPY"),
+    ("AUD/USD", "AUD/USD"),
+    ("USD/CAD", "USD/CAD"),
+    ("USD/CHF", "USD/CHF"),
+    ("NZD/USD", "NZD/USD"),
+    ("EUR/GBP", "EUR/GBP"),
+    ("EUR/JPY", "EUR/JPY"),
+    ("GBP/JPY", "GBP/JPY"),
+]
+
 QUICK_FX_GROUP_1 = [
     ("EUR/USD", "EUR/USD"),
     ("GBP/USD", "GBP/USD"),
@@ -105,15 +148,7 @@ QUICK_FX_GROUP_2 = [
 ]
 
 SCAN_GROUPS = {
-    "MAIN": [
-        ("EUR/USD", "EUR/USD"),
-        ("GBP/USD", "GBP/USD"),
-        ("USD/JPY", "USD/JPY"),
-        ("AUD/USD", "AUD/USD"),
-        ("USD/CAD", "USD/CAD"),
-        ("USD/CHF", "USD/CHF"),
-        ("NZD/USD", "NZD/USD"),
-    ],
+    "MAIN": FX_ONLY_MARKETS[:7],
     "COMMODITIES": [
         ("EUR/GBP", "EUR/GBP"),
         ("EUR/JPY", "EUR/JPY"),
@@ -312,7 +347,7 @@ def api_get(endpoint, params):
         LAST_API_CALL = time.time()
 
     if response.status_code == 429:
-        raise ValueError("تجاوز حد طلبات Twelve Data؛ انتظر قليلاً ثم أعد المحاولة.")
+        raise ValueError("تجاوز حد طلبات Twelve Data (429)؛ انتظر قليلاً.")
 
     response.raise_for_status()
     data = response.json()
@@ -613,15 +648,31 @@ def trend_direction(candles):
     return "NEUTRAL"
 
 # =========================================================
-# 8) محرك التحليل المتوازن (سلاسة + دقة) + ترشيح 30ث/45ث
+# 8) محرك التحليل المزدوج + ترشيح 30ث / 45ث
 # =========================================================
 
-def quality_label(net_score):
-    if net_score >= 8:
-        return "🔥 ممتازة"
-    if net_score >= 6:
-        return "✅ جيدة جداً"
+def get_profile(interval):
+    return STRATEGY_PROFILES["SCALP"] if interval == "1min" else STRATEGY_PROFILES["TREND"]
+
+
+def quality_label(net_score, min_score):
+    if net_score >= min_score + 2:
+        return "🔥 ممتازة جداً"
+    if net_score >= min_score:
+        return "✅ قوية"
     return "⚖️ متوسطة"
+
+
+def count_consecutive_candles(candles, direction):
+    count = 0
+    for c in reversed(candles[:-1]):
+        if direction == "UP" and c["close"] > c["open"]:
+            count += 1
+        elif direction == "DOWN" and c["close"] < c["open"]:
+            count += 1
+        else:
+            break
+    return count
 
 
 def pick_quick_expiry_and_tolerance(current_candle, atr_val, live_price, adx_val):
@@ -634,6 +685,9 @@ def pick_quick_expiry_and_tolerance(current_candle, atr_val, live_price, adx_val
 
 
 def analyze(symbol, interval, include_15m=True):
+    profile = get_profile(interval)
+    min_score = profile["min_score"]
+
     candles = get_candles(symbol, interval, limit=250)
     c5 = get_candles(symbol, "5min", limit=250) if interval != "5min" else candles
     c15 = get_candles(symbol, "15min", limit=250) if include_15m else None
@@ -643,6 +697,7 @@ def analyze(symbol, interval, include_15m=True):
 
     closes = [c["close"] for c in candles]
     current = candles[-1]
+    prev = candles[-2]
 
     e9 = ema(closes, 9)
     e21 = ema(closes, 21)
@@ -670,6 +725,9 @@ def analyze(symbol, interval, include_15m=True):
     upper_ratio = upper_wick / candle_range
     lower_ratio = lower_wick / candle_range
 
+    consec_up = count_consecutive_candles(candles, "UP")
+    consec_down = count_consecutive_candles(candles, "DOWN")
+
     buy_pts = 0
     sell_pts = 0
     buy_penalties = 0
@@ -683,101 +741,130 @@ def analyze(symbol, interval, include_15m=True):
     # 1) الفريمات الكبرى
     if include_15m:
         if t5 == "UP" and t15 == "UP":
-            buy_pts += 3
+            buy_pts += profile["w_mtf_align"]
             reasons_up.append("الفريمان 5د و15د صاعدان")
-        elif t5 == "UP" or t15 == "UP":
-            buy_pts += 1
-            reasons_up.append("أحد الفريمين الأكبر صاعد")
+        elif (profile["require_15m_align"] and t15 == "UP" and t5 != "DOWN") or (
+            not profile["require_15m_align"] and (t5 == "UP" or t15 == "UP")
+        ):
+            buy_pts += profile["w_mtf_single"]
+            reasons_up.append("توافق جزئي إيجابي للفريمات الأكبر")
 
         if t5 == "DOWN" and t15 == "DOWN":
-            sell_pts += 3
+            sell_pts += profile["w_mtf_align"]
             reasons_down.append("الفريمان 5د و15د هابطان")
-        elif t5 == "DOWN" or t15 == "DOWN":
-            sell_pts += 1
-            reasons_down.append("أحد الفريمين الأكبر هابط")
+        elif (profile["require_15m_align"] and t15 == "DOWN" and t5 != "UP") or (
+            not profile["require_15m_align"] and (t5 == "DOWN" or t15 == "DOWN")
+        ):
+            sell_pts += profile["w_mtf_single"]
+            reasons_down.append("توافق جزئي سلبي للفريمات الأكبر")
     else:
         if t5 == "UP":
-            buy_pts += 2
+            buy_pts += profile["w_mtf_single"]
             reasons_up.append("فريم 5د صاعد")
         if t5 == "DOWN":
-            sell_pts += 2
+            sell_pts += profile["w_mtf_single"]
             reasons_down.append("فريم 5د هابط")
 
-    # 2) ترتيب المتوسطات
-    if e9[-1] is not None and e21[-1] is not None and e50[-1] is not None:
-        if e9[-1] > e21[-1] > e50[-1]:
-            buy_pts += 2
-            reasons_up.append("ترتيب المتوسطات صاعد (9 > 21 > 50)")
-        elif e9[-1] < e21[-1] < e50[-1]:
-            sell_pts += 2
-            reasons_down.append("ترتيب المتوسطات هابط (9 < 21 < 50)")
+    # 2) ترتيب المتوسطات المتحركة
+    ema_up = (
+        e9[-1] is not None and e21[-1] is not None and e50[-1] is not None
+        and e9[-1] > e21[-1] > e50[-1]
+    )
+    ema_down = (
+        e9[-1] is not None and e21[-1] is not None and e50[-1] is not None
+        and e9[-1] < e21[-1] < e50[-1]
+    )
 
-    # 3) الزخم RSI
-    if 50 <= r <= 70:
-        buy_pts += 2
-        reasons_up.append(f"زخم صاعد جيد RSI={r:.1f}")
-    elif r > 74:
+    if ema_up:
+        buy_pts += profile["w_ema"]
+        reasons_up.append("ترتيب المتوسطات صاعد (EMA 9 > 21 > 50)")
+    if ema_down:
+        sell_pts += profile["w_ema"]
+        reasons_down.append("ترتيب المتوسطات هابط (EMA 9 < 21 < 50)")
+
+    # 3) الزخم RSI + فلتر استنزاف الزخم
+    if 52 <= r <= 65:
+        buy_pts += profile["w_rsi"]
+        reasons_up.append(f"زخم صاعد متوازن RSI={r:.1f}")
+    elif r > 65:
         buy_penalties += 2
-        notes.append(f"تشبع شرائي مرتفع RSI={r:.1f}")
+        notes.append(f"احتمال تشبع أو امتداد شرائي RSI={r:.1f}")
 
-    if 30 <= r <= 50:
-        sell_pts += 2
-        reasons_down.append(f"زخم هابط جيد RSI={r:.1f}")
-    elif r < 26:
+    if 35 <= r <= 48:
+        sell_pts += profile["w_rsi"]
+        reasons_down.append(f"زخم هابط متوازن RSI={r:.1f}")
+    elif r < 35:
         sell_penalties += 2
-        notes.append(f"تشبع بيعي منخفض RSI={r:.1f}")
+        notes.append(f"احتمال تشبع أو اقتراب ارتداد من القاع RSI={r:.1f}")
 
     # 4) قوة الاتجاه ADX
-    if dx >= 20:
-        buy_pts += 1
-        sell_pts += 1
-        reasons_up.append(f"قوة اتجاه جيدة ADX={dx:.1f}")
-        reasons_down.append(f"قوة اتجاه جيدة ADX={dx:.1f}")
-    elif dx < 14:
+    if 18 <= dx <= 34:
+        buy_pts += profile["w_adx"]
+        sell_pts += profile["w_adx"]
+        reasons_up.append(f"قوة اتجاه صحية ADX={dx:.1f}")
+        reasons_down.append(f"قوة اتجاه صحية ADX={dx:.1f}")
+    elif dx > 34:
+        buy_penalties += 1
+        sell_penalties += 1
+        notes.append(f"قوة اتجاه مرتفعة جداً؛ راقب احتمال التصحيح ADX={dx:.1f}")
+    elif dx < 15:
         buy_penalties += 2
         sell_penalties += 2
-        notes.append(f"ضعف واضح في قوة الاتجاه ADX={dx:.1f}")
+        notes.append(f"ضعف الاتجاه / تذبذب ADX={dx:.1f}")
 
     # 5) شكل الشمعة المكتملة
-    if current["close"] > current["open"] and body_ratio >= 0.35 and upper_ratio <= 0.40:
-        buy_pts += 2
-        reasons_up.append("شمعة صاعدة بجسم واضح وظل علوي مقبول")
-    elif upper_ratio >= 0.55 and current["close"] < current["open"]:
+    if current["close"] > current["open"] and body_ratio >= 0.40 and upper_ratio <= 0.35:
+        buy_pts += profile["w_candle"]
+        reasons_up.append("شمعة صاعدة قوية بجسم واضح وظل علوي محدود")
+    elif upper_ratio >= 0.50:
         buy_penalties += 2
-        notes.append("رفض علوي واضح على الشمعة")
+        notes.append("ظل علوي طويل يشير لضغط بيعي")
 
-    if current["close"] < current["open"] and body_ratio >= 0.35 and lower_ratio <= 0.40:
-        sell_pts += 2
-        reasons_down.append("شمعة هابطة بجسم واضح وظل سفلي مقبول")
-    elif lower_ratio >= 0.55 and current["close"] > current["open"]:
+    if current["close"] < current["open"] and body_ratio >= 0.40 and lower_ratio <= 0.35:
+        sell_pts += profile["w_candle"]
+        reasons_down.append("شمعة هابطة قوية بجسم واضح وظل سفلي محدود")
+    elif lower_ratio >= 0.50:
         sell_penalties += 2
-        notes.append("رفض سفلي واضح على الشمعة")
+        notes.append("ظل سفلي طويل يشير لضغط شرائي/ارتداد")
 
-    # 6) شمعة انفجارية أو امتداد مفرط
-    if candle_range > a * 2.2:
+    # 6) الشموع المتتالية والانعكاس السابق
+    if consec_up >= 3:
+        buy_penalties += 2
+        notes.append(f"سبقتها {consec_up} شموع صاعدة متتالية")
+    if consec_down >= 3:
+        sell_penalties += 2
+        notes.append(f"سبقتها {consec_down} شموع هابطة متتالية")
+
+    if prev["close"] > prev["open"] and current["close"] < current["open"]:
+        buy_penalties += 1
+    if prev["close"] < prev["open"] and current["close"] > current["open"]:
+        sell_penalties += 1
+
+    # 7) شمعة انفجارية أو امتداد مفرط عن EMA9
+    if candle_range > a * 2.1:
         hard_blockers.append("مدى الشمعة انفجاري مقارنة بـ ATR")
-    elif candle_range > a * 1.7:
+    elif candle_range > a * 1.65:
         buy_penalties += 1
         sell_penalties += 1
         notes.append("حركة الشمعة أكبر من المعتاد")
 
-    if e9[-1] is not None and abs(current["close"] - e9[-1]) / a > 1.35:
+    if e9[-1] is not None and abs(current["close"] - e9[-1]) / a > profile["max_ext_ema9_atr"]:
         buy_penalties += 1
         sell_penalties += 1
-        notes.append("السعر ممتد نسبياً عن EMA9")
+        notes.append("السعر ممتد بعيداً عن EMA9")
 
-    # 7) السعر اللحظي وموقعه من إغلاق الشمعة
+    # 8) السعر اللحظي وموقعه من إغلاق الشمعة
     live_price = get_price(symbol)
     live_diff_atr = (live_price - current["close"]) / a
 
-    if abs(live_diff_atr) > 0.75:
+    if abs(live_diff_atr) > profile["max_live_diff_atr"]:
         hard_blockers.append("السعر اللحظي ابتعد كثيراً عن إغلاق الشمعة")
-    elif live_diff_atr < -0.35:
+    elif live_diff_atr < -0.30:
         buy_penalties += 1
-        notes.append("تراجع لحظي بسيط مقابل الصعود")
-    elif live_diff_atr > 0.35:
+        notes.append("تراجع لحظي مقابل الصعود")
+    elif live_diff_atr > 0.30:
         sell_penalties += 1
-        notes.append("ارتداد لحظي بسيط مقابل الهبوط")
+        notes.append("ارتداد لحظي مقابل الهبوط")
 
     candle_start, elapsed, remaining = candle_clock(interval)
     if elapsed > SECONDS[interval] * 0.85:
@@ -792,21 +879,45 @@ def analyze(symbol, interval, include_15m=True):
     net_score = 0
     reasons = []
 
-    if not hard_blockers:
-        if net_up >= MIN_NET_SCORE and net_up > net_down and not (include_15m and t5 == "DOWN" and t15 == "DOWN"):
-            direction = "UP"
-            net_score = net_up
-            reasons = reasons_up
-        elif net_down >= MIN_NET_SCORE and net_down > net_up and not (include_15m and t5 == "UP" and t15 == "UP"):
-            direction = "DOWN"
-            net_score = net_down
-            reasons = reasons_down
+    opposite_15m_buy = include_15m and profile["block_opposite_15m"] and t15 == "DOWN"
+    opposite_15m_sell = include_15m and profile["block_opposite_15m"] and t15 == "UP"
+
+    can_buy = (
+        not hard_blockers
+        and not opposite_15m_buy
+        and not (include_15m and t5 == "DOWN" and t15 == "DOWN")
+        and r <= 68
+        and net_up >= min_score
+        and net_up > net_down
+    )
+
+    can_sell = (
+        not hard_blockers
+        and not opposite_15m_sell
+        and not (include_15m and t5 == "UP" and t15 == "UP")
+        and r >= 32
+        and net_down >= min_score
+        and net_down > net_up
+    )
+
+    if can_buy:
+        direction = "UP"
+        net_score = net_up
+        reasons = reasons_up
+    elif can_sell:
+        direction = "DOWN"
+        net_score = net_down
+        reasons = reasons_down
 
     blockers = list(hard_blockers)
     if direction == "WAIT":
-        if max(net_up, net_down) < MIN_NET_SCORE:
+        if opposite_15m_buy and net_up >= min_score:
+            blockers.append("فريم 15د هابط؛ يُمنع الشراء المعاكس")
+        if opposite_15m_sell and net_down >= min_score:
+            blockers.append("فريم 15د صاعد؛ يُمنع البيع المعاكس")
+        if max(net_up, net_down) < min_score:
             blockers.append(
-                f"صافي النقاط ({max(net_up, net_down)}) أقل من المطلوب ({MIN_NET_SCORE})"
+                f"صافي النقاط ({max(net_up, net_down)}) أقل من المطلوب ({min_score})"
             )
         blockers.extend(notes)
 
@@ -816,6 +927,7 @@ def analyze(symbol, interval, include_15m=True):
 
     return {
         "direction": direction,
+        "style_label": profile["name"],
         "price": live_price,
         "candle_close": current["close"],
         "live_diff_atr": live_diff_atr,
@@ -824,10 +936,11 @@ def analyze(symbol, interval, include_15m=True):
         "atr": a,
         "trend5": t5,
         "trend15": t15,
+        "ema_order": "9 > 21 > 50" if ema_up else ("9 < 21 < 50" if ema_down else "غير مرتب"),
         "buy_score": net_up,
         "sell_score": net_down,
         "score": net_score,
-        "quality": quality_label(net_score) if direction != "WAIT" else "—",
+        "quality": quality_label(net_score, min_score) if direction != "WAIT" else "—",
         "reasons": reasons,
         "notes": notes,
         "blockers": blockers,
@@ -864,7 +977,7 @@ def backtest(symbol, interval):
         c = history[-1]
 
         rng = c["high"] - c["low"]
-        if rng <= 0 or dx < 16:
+        if rng <= 0 or not (18 <= dx <= 34):
             continue
 
         body_ratio = abs(c["close"] - c["open"]) / rng
@@ -872,22 +985,22 @@ def backtest(symbol, interval):
         upper = c["high"] - max(c["open"], c["close"])
         lower = min(c["open"], c["close"]) - c["low"]
 
-        if body_ratio < 0.35 or upper / rng > 0.40 or lower / rng > 0.40:
+        if body_ratio < 0.40 or upper / rng > 0.35 or lower / rng > 0.35:
             continue
 
         direction = None
         if (
             e9[-1] is not None and e21[-1] is not None and e50[-1] is not None
             and e9[-1] > e21[-1] > e50[-1]
-            and 50 <= r <= 72
-            and location >= 0.60
+            and 52 <= r <= 65
+            and location >= 0.65
         ):
             direction = "UP"
         elif (
             e9[-1] is not None and e21[-1] is not None and e50[-1] is not None
             and e9[-1] < e21[-1] < e50[-1]
-            and 28 <= r <= 50
-            and location <= 0.40
+            and 35 <= r <= 48
+            and location <= 0.35
         ):
             direction = "DOWN"
 
@@ -973,9 +1086,9 @@ def clock_keyboard(symbol, interval):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "🤖 بوت التحليل المطور (فحص يدوي)\n"
+        "🤖 بوت التحليل المزدوج (فحص يدوي)\n"
         "⚡ سريع 1 و2 (30ث / 45ث) — 5 أزواج لكل زر، أقصى صفقتين.\n"
-        "الفريمات الصغرى: 1د و5د | الفريمات الكبرى: 5د و15د.\n\n"
+        "🧭 اتجاه (5د و15د) مع حماية من الانعكاس واستنزاف الزخم.\n\n"
         "الأوامر: /help",
         reply_markup=main_keyboard()
     )
@@ -1147,7 +1260,7 @@ async def execute_quick_scan(query, markets, group_title):
         msg = (
             f"{direction_text} | {res['quick_label']} (تنفيذ سريع)\n"
             f"السوق: {name}\n"
-            f"مرجع التحليل: {INTERVAL_LABELS[interval]} | اتجاه 5د: {res['trend5']}\n"
+            f"مرجع التحليل: {INTERVAL_LABELS[interval]} | فريم 5د: {res['trend5']}\n"
             f"جودة الفرصة: {res['quality']} ({res['score']} نقاط)\n"
             f"السعر المرجعي: {res['price']:.8g}\n"
             f"الحد الأقصى للانحراف المسموح: ±{res['max_slippage']:.8g}\n"
@@ -1185,7 +1298,7 @@ async def execute_quick_scan(query, markets, group_title):
 async def execute_scan(query, markets, intervals, group_title):
     interval_text = "، ".join(INTERVAL_LABELS[x] for x in intervals)
     await query.edit_message_text(
-        f"🔍 بدأ الفحص المطور\n\n"
+        f"🔍 بدأ الفحص المزدوج\n\n"
         f"المجموعة: {group_title}\n"
         f"الفريمات: {interval_text}\n\n"
         "⏳ يجري فحص الأسواق..."
@@ -1213,14 +1326,15 @@ async def execute_scan(query, markets, intervals, group_title):
                     notes_block = "\nملاحظات:\n" + "\n".join("• " + n for n in res["notes"])
 
                 message = (
-                    f"{direction_text}\n"
+                    f"{direction_text} | {res['style_label']}\n"
                     f"السوق: {name}\n"
                     f"الفريم: {INTERVAL_LABELS[interval]}\n"
                     f"جودة الفرصة: {res['quality']} ({score} نقاط)\n"
                     f"السعر: {res['price']:.8g}\n"
                     f"إغلاق آخر شمعة: {res['candle_close']:.8g}\n"
                     f"RSI: {res['rsi']:.1f} | ADX: {res['adx']:.1f}\n"
-                    f"اتجاه 5د: {res['trend5']} | 15د: {res['trend15']}\n"
+                    f"المتوسطات: {res['ema_order']}\n"
+                    f"فريم 5د: {res['trend5']} // فريم 15د: {res['trend15']}\n"
                     f"{notes_block}\n\n"
                     f"⏳ المنقضي من الشمعة: {fmt_duration(res['elapsed'])}\n"
                     f"⌛ المتبقي لإغلاق الشمعة: {fmt_duration(res['remaining'])}\n\n"
@@ -1238,17 +1352,17 @@ async def execute_scan(query, markets, intervals, group_title):
                 logger.warning("Scan failed %s %s: %s", symbol, interval, e)
 
     summary = (
-        "🔎 انتهى الفحص المطور\n\n"
+        "🔎 انتهى الفحص المزدوج\n\n"
         f"المجموعة: {group_title}\n"
-        f"عدد الأسواق: {len(markets)}\n"
         f"الفريمات: {interval_text}\n"
+        f"عدد الأسواق: {len(markets)}\n"
         f"عدد الإشارات المقبولة: {len(found)}\n"
         f"الأخطاء أو البيانات غير المتاحة: {errors}\n\n"
     )
     summary += (
         "👇 تفاصيل كل إشارة مرسلة في رسالة مستقلة."
         if found else
-        "لم تظهر فرص تحقق الحد المطلوب من النقاط حالياً."
+        "لم تظهر فرص تحقق الحد المطلوب من الدقة حالياً."
     )
 
     await query.edit_message_text(
@@ -1398,11 +1512,12 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if res["direction"] == "WAIT":
             message = (
-                f"⚪ انتظار — لا دخول\n"
+                f"⚪ انتظار — لا دخول | {res['style_label']}\n"
                 f"السوق: {symbol}\n"
                 f"الفريم: {INTERVAL_LABELS[interval]}\n"
                 f"السعر: {res['price']:.8g}\n"
-                f"اتجاه 5د: {res['trend5']} | 15د: {res['trend15']}\n"
+                f"المتوسطات: {res['ema_order']}\n"
+                f"فريم 5د: {res['trend5']} // فريم 15د: {res['trend15']}\n"
                 f"RSI: {res['rsi']:.1f} | ADX: {res['adx']:.1f}\n\n"
                 "أسباب الانتظار:\n"
                 + "\n".join("• " + x for x in (res["blockers"] or ["الشروط غير مكتملة"]))
@@ -1425,7 +1540,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 notes_part = "\nملاحظات:\n" + "\n".join("• " + n for n in res["notes"])
 
             message = (
-                f"{'🟢 إشارة صعود' if res['direction'] == 'UP' else '🔴 إشارة هبوط'}\n"
+                f"{'🟢 إشارة صعود' if res['direction'] == 'UP' else '🔴 إشارة هبوط'} | {res['style_label']}\n"
                 f"السوق: {symbol}\n"
                 f"الفريم: {INTERVAL_LABELS[interval]}\n"
                 f"جودة الفرصة: {res['quality']} ({score} نقاط)\n"
@@ -1433,7 +1548,8 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"إغلاق آخر شمعة مكتملة: {res['candle_close']:.8g}\n"
                 f"RSI: {res['rsi']:.1f} | ADX: {res['adx']:.1f}\n"
                 f"ATR: {res['atr']:.8g}\n"
-                f"اتجاه 5د: {res['trend5']} | 15د: {res['trend15']}\n\n"
+                f"المتوسطات: {res['ema_order']}\n"
+                f"فريم 5د: {res['trend5']} // فريم 15د: {res['trend15']}\n\n"
                 "أسباب القبول:\n"
                 + "\n".join("• " + x for x in res["reasons"])
                 + notes_part
@@ -1511,7 +1627,7 @@ def main():
     app.add_handler(CallbackQueryHandler(buttons))
     app.add_error_handler(error_handler)
 
-    logger.info("Smart EO Signal Bot started (manual scan mode).")
+    logger.info("Dual-Profile EO Signal Bot started (manual scan mode).")
     app.run_polling(drop_pending_updates=True)
 
 
