@@ -118,19 +118,6 @@ MARKETS = [
     ("Solana", "SOL/USD"),
 ]
 
-FX_ONLY_MARKETS = [
-    ("EUR/USD", "EUR/USD"),
-    ("GBP/USD", "GBP/USD"),
-    ("USD/JPY", "USD/JPY"),
-    ("AUD/USD", "AUD/USD"),
-    ("USD/CAD", "USD/CAD"),
-    ("USD/CHF", "USD/CHF"),
-    ("NZD/USD", "NZD/USD"),
-    ("EUR/GBP", "EUR/GBP"),
-    ("EUR/JPY", "EUR/JPY"),
-    ("GBP/JPY", "GBP/JPY"),
-]
-
 QUICK_FX_GROUP_1 = [
     ("EUR/USD", "EUR/USD"),
     ("GBP/USD", "GBP/USD"),
@@ -148,7 +135,15 @@ QUICK_FX_GROUP_2 = [
 ]
 
 SCAN_GROUPS = {
-    "MAIN": FX_ONLY_MARKETS[:7],
+    "MAIN": [
+        ("EUR/USD", "EUR/USD"),
+        ("GBP/USD", "GBP/USD"),
+        ("USD/JPY", "USD/JPY"),
+        ("AUD/USD", "AUD/USD"),
+        ("USD/CAD", "USD/CAD"),
+        ("USD/CHF", "USD/CHF"),
+        ("NZD/USD", "NZD/USD"),
+    ],
     "COMMODITIES": [
         ("EUR/GBP", "EUR/GBP"),
         ("EUR/JPY", "EUR/JPY"),
@@ -347,7 +342,7 @@ def api_get(endpoint, params):
         LAST_API_CALL = time.time()
 
     if response.status_code == 429:
-        raise ValueError("تجاوز حد طلبات Twelve Data (429)؛ انتظر قليلاً.")
+        raise ValueError("تجاوز حد طلبات Twelve Data؛ انتظر قليلاً ثم أعد المحاولة.")
 
     response.raise_for_status()
     data = response.json()
@@ -648,7 +643,7 @@ def trend_direction(candles):
     return "NEUTRAL"
 
 # =========================================================
-# 8) محرك التحليل المزدوج + ترشيح 30ث / 45ث
+# 8) محرك التحليل المزدوج (سكالبينج 1د + اتجاه 5د/15د) + ترشيح 30ث/45ث
 # =========================================================
 
 def get_profile(interval):
@@ -738,7 +733,7 @@ def analyze(symbol, interval, include_15m=True):
     notes = []
     hard_blockers = []
 
-    # 1) الفريمات الكبرى
+    # 1) الفريمات الكبرى (5د و15د) حسب النمط
     if include_15m:
         if t5 == "UP" and t15 == "UP":
             buy_pts += profile["w_mtf_align"]
