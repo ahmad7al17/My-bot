@@ -5,6 +5,7 @@ import sqlite3
 import logging
 import asyncio
 import threading
+from contextlib import closing
 from datetime import datetime, timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -44,6 +45,7 @@ STRATEGY_PROFILES = {
         "w_rsi": 2,
         "w_adx": 1,
         "w_candle": 3,
+        "w_structure": 2,
         "max_live_diff_atr": 0.55,
         "max_ext_ema9_atr": 1.15,
         "block_opposite_15m": False,
@@ -58,6 +60,7 @@ STRATEGY_PROFILES = {
         "w_rsi": 2,
         "w_adx": 2,
         "w_candle": 2,
+        "w_structure": 2,
         "max_live_diff_atr": 0.75,
         "max_ext_ema9_atr": 1.45,
         "block_opposite_15m": True,
@@ -118,34 +121,9 @@ MARKETS = [
     ("Solana", "SOL/USD"),
 ]
 
-FX_ONLY_MARKETS = [
-    ("EUR/USD", "EUR/USD"),
-    ("GBP/USD", "GBP/USD"),
-    ("USD/JPY", "USD/JPY"),
-    ("AUD/USD", "AUD/USD"),
-    ("USD/CAD", "USD/CAD"),
-    ("USD/CHF", "USD/CHF"),
-    ("NZD/USD", "NZD/USD"),
-    ("EUR/GBP", "EUR/GBP"),
-    ("EUR/JPY", "EUR/JPY"),
-    ("GBP/JPY", "GBP/JPY"),
-]
-
-QUICK_FX_GROUP_1 = [
-    ("EUR/USD", "EUR/USD"),
-    ("GBP/USD", "GBP/USD"),
-    ("USD/JPY", "USD/JPY"),
-    ("AUD/USD", "AUD/USD"),
-    ("USD/CAD", "USD/CAD"),
-]
-
-QUICK_FX_GROUP_2 = [
-    ("USD/CHF", "USD/CHF"),
-    ("NZD/USD", "NZD/USD"),
-    ("EUR/GBP", "EUR/GBP"),
-    ("EUR/JPY", "EUR/JPY"),
-    ("GBP/JPY", "GBP/JPY"),
-]
+FX_ONLY_MARKETS = MARKETS[:10]
+QUICK_FX_GROUP_1 = MARKETS[:5]
+QUICK_FX_GROUP_2 = MARKETS[5:10]
 
 SCAN_GROUPS = {
     "MAIN": FX_ONLY_MARKETS[:7],
@@ -156,11 +134,7 @@ SCAN_GROUPS = {
         ("الذهب XAU/USD", "XAU/USD"),
         ("الفضة XAG/USD", "XAG/USD"),
     ],
-    "DIGITAL": [
-        ("Bitcoin", "BTC/USD"),
-        ("Ethereum", "ETH/USD"),
-        ("Solana", "SOL/USD"),
-    ],
+    "DIGITAL": MARKETS[12:],
     "USD_EUR_GBP": [
         ("EUR/USD", "EUR/USD"),
         ("GBP/USD", "GBP/USD"),
@@ -175,10 +149,7 @@ SCAN_GROUPS = {
         ("EUR/JPY", "EUR/JPY"),
         ("GBP/JPY", "GBP/JPY"),
     ],
-    "GOLD_SILVER": [
-        ("الذهب XAU/USD", "XAU/USD"),
-        ("الفضة XAG/USD", "XAG/USD"),
-    ],
+    "GOLD_SILVER": MARKETS[10:12],
 }
 
 SHORT_INTERVALS = ("1min", "5min")
@@ -217,17 +188,20 @@ CACHE = {}
 CACHE_LOCK = threading.Lock()
 API_LOCK = threading.Lock()
 LAST_API_CALL = 0.0
+HTTP_SESSION = requests.Session()
 
 # =========================================================
 # 4) قاعدة البيانات وسجل الإشارات
 # =========================================================
 
 def db_connect():
-    return sqlite3.connect(DB_PATH, timeout=20)
+    con = sqlite3.connect(DB_PATH, timeout=20)
+    con.execute("PRAGMA journal_mode=WAL;")
+    return con
 
 
 def init_db():
-    with db_connect() as con:
+    with closing(db_connect()) as con, con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS signals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -254,12 +228,10 @@ def init_db():
         if "expiry_seconds" not in cols:
             con.execute("ALTER TABLE signals ADD COLUMN expiry_seconds INTEGER")
 
-        con.commit()
-
 
 def save_signal(symbol, expiry, direction, price, score, expiry_seconds=None):
     sec = expiry_seconds if expiry_seconds is not None else SECONDS.get(expiry, 60)
-    with db_connect() as con:
+    with closing(db_connect()) as con, con:
         cur = con.execute("""
             INSERT INTO signals
             (created_at, symbol, expiry_interval, direction,
@@ -274,12 +246,11 @@ def save_signal(symbol, expiry, direction, price, score, expiry_seconds=None):
             score,
             sec
         ))
-        con.commit()
         return cur.lastrowid
 
 
 def start_trade(signal_id):
-    with db_connect() as con:
+    with closing(db_connect()) as con, con:
         row = con.execute(
             "SELECT result, trade_started_at FROM signals WHERE id=?",
             (signal_id,)
@@ -292,22 +263,20 @@ def start_trade(signal_id):
             "UPDATE signals SET trade_started_at=? WHERE id=?",
             (time.time(), signal_id)
         )
-        con.commit()
         return True
 
 
 def set_result(signal_id, result):
-    with db_connect() as con:
+    with closing(db_connect()) as con, con:
         cur = con.execute("""
             UPDATE signals SET result=?
             WHERE id=? AND result='PENDING'
         """, (result, signal_id))
-        con.commit()
         return cur.rowcount > 0
 
 
 def get_signal(signal_id):
-    with db_connect() as con:
+    with closing(db_connect()) as con:
         return con.execute("""
             SELECT id, symbol, expiry_interval, direction,
                    entry_price, score, result, trade_started_at,
@@ -317,45 +286,62 @@ def get_signal(signal_id):
 
 
 def get_stats():
-    with db_connect() as con:
+    with closing(db_connect()) as con:
         rows = con.execute(
             "SELECT result, COUNT(*) FROM signals GROUP BY result"
         ).fetchall()
     return {r: n for r, n in rows}
 
 # =========================================================
-# 5) API وبيانات الشموع مع الكاش
+# 5) API وبيانات الشموع مع الكاش وإعادة المحاولة
 # =========================================================
 
-def api_get(endpoint, params):
+def api_get(endpoint, params, retries=2):
     global LAST_API_CALL
 
-    with API_LOCK:
-        wait = 0.85 - (time.time() - LAST_API_CALL)
-        if wait > 0:
-            time.sleep(wait)
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            with API_LOCK:
+                wait = 0.85 - (time.time() - LAST_API_CALL)
+                if wait > 0:
+                    time.sleep(wait)
 
-        params = dict(params)
-        params["apikey"] = API_KEY
+                req_params = dict(params)
+                req_params["apikey"] = API_KEY
 
-        response = requests.get(
-            f"{BASE_URL}/{endpoint}",
-            params=params,
-            timeout=20
-        )
+                response = HTTP_SESSION.get(
+                    f"{BASE_URL}/{endpoint}",
+                    params=req_params,
+                    timeout=20
+                )
+                LAST_API_CALL = time.time()
 
-        LAST_API_CALL = time.time()
+            if response.status_code == 429:
+                if attempt < retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise ValueError("تجاوز حد طلبات Twelve Data (429)؛ انتظر قليلاً.")
 
-    if response.status_code == 429:
-        raise ValueError("تجاوز حد طلبات Twelve Data (429)؛ انتظر قليلاً.")
+            if response.status_code >= 500 and attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
 
-    response.raise_for_status()
-    data = response.json()
+            response.raise_for_status()
+            data = response.json()
 
-    if data.get("status") == "error" or "code" in data:
-        raise ValueError(data.get("message", "خطأ من مزود البيانات"))
+            if isinstance(data, dict) and (data.get("status") == "error" or "code" in data):
+                raise ValueError(data.get("message", "خطأ من مزود البيانات"))
 
-    return data
+            return data
+        except requests.RequestException as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            raise ValueError(f"تعذر الاتصال بمزود البيانات: {e}") from e
+
+    raise ValueError(str(last_err) if last_err else "خطأ غير متوقع في API.")
 
 
 def get_price(symbol):
@@ -441,26 +427,25 @@ def get_candles(symbol, interval, limit=250):
     if "values" not in data or not data["values"]:
         raise ValueError("لا توجد شموع لهذا السوق.")
 
-    now = time.time()
+    fetch_now = time.time()
     candles = []
 
-    for item in reversed(data["values"]):
+    for row in reversed(data["values"]):
         try:
-            dt = parse_datetime(item["datetime"])
+            dt = parse_datetime(row["datetime"])
             c = {
                 "timestamp": dt.timestamp(),
-                "open": float(item["open"]),
-                "high": float(item["high"]),
-                "low": float(item["low"]),
-                "close": float(item["close"]),
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
             }
             vals = [c["open"], c["high"], c["low"], c["close"]]
             if not all(math.isfinite(v) and v > 0 for v in vals):
                 continue
 
-            if c["timestamp"] + source_seconds <= now:
+            if c["timestamp"] + source_seconds <= fetch_now:
                 candles.append(c)
-
         except (ValueError, TypeError, KeyError):
             continue
 
@@ -475,7 +460,7 @@ def get_candles(symbol, interval, limit=250):
         )
 
     with CACHE_LOCK:
-        CACHE[key] = {"time": now, "candles": candles}
+        CACHE[key] = {"time": fetch_now, "candles": candles}
 
     return candles
 
@@ -579,7 +564,7 @@ def adx(candles, period=14):
     return sum(dx_values[-period:]) / min(period, len(dx_values))
 
 # =========================================================
-# 7) توقيت الشمعة والاتجاه وهندسة الشموع
+# 7) توقيت الشمعة والاتجاه وهندسة الشموع والسيولة
 # =========================================================
 
 def candle_clock(interval, now=None):
@@ -635,7 +620,7 @@ def trend_direction(candles):
     e20 = ema(closes, 20)
     e50 = ema(closes, 50)
 
-    if e20[-1] is None or e50[-1] is None:
+    if e20[-1] is None or e50[-1] is None or e20[-4] is None:
         return "NEUTRAL"
 
     slope = e20[-1] - e20[-4]
@@ -682,6 +667,18 @@ def candle_anatomy(candles, atr_val):
     swing_high = max(c["high"] for c in recent_slice)
     swing_low = min(c["low"] for c in recent_slice)
 
+    # كسر كاذب ثم استعادة (Liquidity Sweep + Reclaim)
+    bull_sweep_reclaim = (
+        curr["low"] < swing_low
+        and curr["close"] > swing_low
+        and close_pos >= 0.58
+    )
+    bear_sweep_reclaim = (
+        curr["high"] > swing_high
+        and curr["close"] < swing_high
+        and close_pos <= 0.42
+    )
+
     near_resistance = (swing_high - curr["close"]) <= atr_val * 0.25 and curr["close"] < swing_high
     near_support = (curr["close"] - swing_low) <= atr_val * 0.25 and curr["close"] > swing_low
 
@@ -695,6 +692,8 @@ def candle_anatomy(candles, atr_val):
         "bear_engulf": bear_engulf,
         "bull_rejection": bull_rejection,
         "bear_rejection": bear_rejection,
+        "bull_sweep_reclaim": bull_sweep_reclaim,
+        "bear_sweep_reclaim": bear_sweep_reclaim,
         "near_resistance": near_resistance,
         "near_support": near_support,
     }
@@ -731,9 +730,9 @@ def pick_quick_expiry_and_tolerance(current_candle, atr_val, live_price, adx_val
     rng = current_candle["high"] - current_candle["low"]
     impulsive = (rng > atr_val * 1.15) or (adx_val >= 27)
     expiry_key = "30s" if impulsive else "45s"
-    expiry_label, expiry_sec = QUICK_EXPIRIES[expiry_key]
+    _, expiry_sec = QUICK_EXPIRIES[expiry_key]
     max_slippage = max(atr_val * 0.35, live_price * 0.00012)
-    return expiry_key, expiry_label, expiry_sec, max_slippage
+    return expiry_key, QUICK_EXPIRIES[expiry_key][0], expiry_sec, max_slippage
 
 
 def quick_rank_key(item):
@@ -873,21 +872,26 @@ def analyze(symbol, interval, include_15m=True):
         sell_penalties += 1
         notes.append(f"تذبذب نسبي ADX={dx:.1f}")
 
-    # 5) تشريح الشمعة والابتلاع والرفض
+    # 5) تشريح الشمعة والابتلاع والرفض والسيولة
     bull_candle_ok = (
         (current["close"] > current["open"] and body_ratio >= 0.35 and anatomy["close_pos"] >= 0.58)
         or anatomy["bull_engulf"]
         or anatomy["bull_rejection"]
+        or anatomy["bull_sweep_reclaim"]
     )
     bear_candle_ok = (
         (current["close"] < current["open"] and body_ratio >= 0.35 and anatomy["close_pos"] <= 0.42)
         or anatomy["bear_engulf"]
         or anatomy["bear_rejection"]
+        or anatomy["bear_sweep_reclaim"]
     )
 
     if bull_candle_ok:
         buy_pts += profile["w_candle"]
-        if anatomy["bull_engulf"]:
+        if anatomy["bull_sweep_reclaim"]:
+            buy_pts += profile["w_structure"]
+            reasons_up.append("مصيدة سيولة سفلية واستعادة للقاع")
+        elif anatomy["bull_engulf"]:
             reasons_up.append("شمعة ابتلاع شرائي مؤكدة")
         elif anatomy["bull_rejection"]:
             reasons_up.append("رفض سعري سفلي واضح مع إغلاق قوي")
@@ -899,7 +903,10 @@ def analyze(symbol, interval, include_15m=True):
 
     if bear_candle_ok:
         sell_pts += profile["w_candle"]
-        if anatomy["bear_engulf"]:
+        if anatomy["bear_sweep_reclaim"]:
+            sell_pts += profile["w_structure"]
+            reasons_down.append("مصيدة سيولة علوية واستعادة للقمة")
+        elif anatomy["bear_engulf"]:
             reasons_down.append("شمعة ابتلاع بيعي مؤكدة")
         elif anatomy["bear_rejection"]:
             reasons_down.append("رفض سعري علوي واضح مع إغلاق ضعيف")
@@ -1045,7 +1052,7 @@ def analyze(symbol, interval, include_15m=True):
     }
 
 # =========================================================
-# 9) الاختبار التاريخي التقريبي
+# 9) الاختبار التاريخي المتوافق مع الفلاتر
 # =========================================================
 
 def backtest(symbol, interval):
@@ -1053,6 +1060,8 @@ def backtest(symbol, interval):
     if len(candles) < 120:
         raise ValueError("لا توجد بيانات كافية للاختبار التاريخي.")
 
+    profile = get_profile(interval)
+    min_score = profile["min_score"]
     wins = losses = ties = trades = 0
 
     for i in range(100, len(candles) - 1):
@@ -1063,35 +1072,64 @@ def backtest(symbol, interval):
         e21 = ema(close, 21)
         e50 = ema(close, 50)
         r = rsi(close)
+        a = atr(history)
         dx = adx(history)
-        c = history[-1]
+        curr = history[-1]
+        prev = history[-2]
 
-        rng = c["high"] - c["low"]
-        if rng <= 0 or not (16 <= dx <= 38):
+        if a <= 0:
             continue
 
-        body_ratio = abs(c["close"] - c["open"]) / rng
-        location = (c["close"] - c["low"]) / rng
-        upper = c["high"] - max(c["open"], c["close"])
-        lower = min(c["open"], c["close"]) - c["low"]
-
-        if body_ratio < 0.35 or upper / rng > 0.45 or lower / rng > 0.45:
+        anatomy = candle_anatomy(history, a)
+        rng = anatomy["rng"]
+        if rng <= 0 or rng > a * 2.4 or not (14 <= dx <= 42):
             continue
+
+        ema_up = e9[-1] is not None and e21[-1] is not None and e50[-1] is not None and e9[-1] > e21[-1] > e50[-1]
+        ema_down = e9[-1] is not None and e21[-1] is not None and e50[-1] is not None and e9[-1] < e21[-1] < e50[-1]
+
+        buy_pts = 0
+        sell_pts = 0
+
+        if ema_up:
+            buy_pts += profile["w_ema"]
+        if ema_down:
+            sell_pts += profile["w_ema"]
+        if 50 <= r <= 68:
+            buy_pts += profile["w_rsi"]
+        if 32 <= r <= 50:
+            sell_pts += profile["w_rsi"]
+        if 16 <= dx <= 38:
+            buy_pts += profile["w_adx"]
+            sell_pts += profile["w_adx"]
+
+        bull_ok = (
+            (curr["close"] > curr["open"] and anatomy["body_ratio"] >= 0.35 and anatomy["close_pos"] >= 0.58)
+            or anatomy["bull_engulf"] or anatomy["bull_rejection"] or anatomy["bull_sweep_reclaim"]
+        )
+        bear_ok = (
+            (curr["close"] < curr["open"] and anatomy["body_ratio"] >= 0.35 and anatomy["close_pos"] <= 0.42)
+            or anatomy["bear_engulf"] or anatomy["bear_rejection"] or anatomy["bear_sweep_reclaim"]
+        )
+
+        if bull_ok:
+            buy_pts += profile["w_candle"] + (profile["w_structure"] if anatomy["bull_sweep_reclaim"] else 0)
+        if bear_ok:
+            sell_pts += profile["w_candle"] + (profile["w_structure"] if anatomy["bear_sweep_reclaim"] else 0)
+
+        if anatomy["near_resistance"]:
+            buy_pts -= 1
+        if anatomy["near_support"]:
+            sell_pts -= 1
+        if prev["close"] > prev["open"] and curr["close"] < curr["open"]:
+            buy_pts -= 1
+        if prev["close"] < prev["open"] and curr["close"] > curr["open"]:
+            sell_pts -= 1
 
         direction = None
-        if (
-            e9[-1] is not None and e21[-1] is not None and e50[-1] is not None
-            and e9[-1] > e21[-1] > e50[-1]
-            and 50 <= r <= 68
-            and location >= 0.58
-        ):
+        if buy_pts >= min_score and buy_pts > sell_pts and r <= 73:
             direction = "UP"
-        elif (
-            e9[-1] is not None and e21[-1] is not None and e50[-1] is not None
-            and e9[-1] < e21[-1] < e50[-1]
-            and 32 <= r <= 50
-            and location <= 0.42
-        ):
+        elif sell_pts >= min_score and sell_pts > buy_pts and r >= 27:
             direction = "DOWN"
 
         if not direction:
@@ -1099,9 +1137,9 @@ def backtest(symbol, interval):
 
         trades += 1
         nxt = candles[i + 1]["close"]
-        if nxt == c["close"]:
+        if nxt == curr["close"]:
             ties += 1
-        elif (direction == "UP" and nxt > c["close"]) or (direction == "DOWN" and nxt < c["close"]):
+        elif (direction == "UP" and nxt > curr["close"]) or (direction == "DOWN" and nxt < curr["close"]):
             wins += 1
         else:
             losses += 1
@@ -1178,7 +1216,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "🤖 بوت التحليل المزدوج (فحص يدوي)\n"
         "⚡ سريع 1 و2 (30ث / 45ث) — 5 أزواج لكل زر، أقصى صفقتين.\n"
-        "🧭 اتجاه (5د و15د) بتشريح متقدم للشموع وهيكل السوق.\n\n"
+        "🧭 اتجاه (5د و15د) بتشريح متقدم للشموع والسيولة وهيكل السوق.\n\n"
         "الأوامر: /help",
         reply_markup=main_keyboard()
     )
@@ -1191,7 +1229,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/result ID WIN — تسجيل فوز\n"
         "/result ID LOSS — تسجيل خسارة\n"
         "/result ID TIE — تسجيل تعادل\n"
-        "/backtest EUR/USD 1min — اختبار تاريخي تقريبي\n"
+        "/backtest EUR/USD 1min — اختبار تاريخي متوافق مع الفلاتر\n"
         "/compare EUR/USD 1.08500 — مقارنة السعر مع EO\n"
         "/timer ID — الوقت المتبقي للصفقة\n\n"
         "الفريمات المتاحة: 1min, 5min, 15min."
@@ -1277,7 +1315,7 @@ async def backtest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         res = await asyncio.to_thread(backtest, symbol, interval)
         await update.effective_message.reply_text(
-            f"📈 اختبار تاريخي تقريبي: {symbol} [{INTERVAL_LABELS[interval]}]\n\n"
+            f"📈 اختبار تاريخي متوافق: {symbol} [{INTERVAL_LABELS[interval]}]\n\n"
             f"الإشارات المختبرة: {res['trades']}\n"
             f"فوز: {res['wins']}\n"
             f"خسارة: {res['losses']}\n"
