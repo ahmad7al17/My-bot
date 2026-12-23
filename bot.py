@@ -39,6 +39,7 @@ STRATEGY_PROFILES = {
     "SCALP": {
         "name": "⚡ سكالبينج",
         "min_score": 6,
+        "score_margin": 2,
         "w_mtf_align": 2,
         "w_mtf_single": 1,
         "w_ema": 2,
@@ -52,8 +53,9 @@ STRATEGY_PROFILES = {
         "require_15m_align": False,
     },
     "TREND": {
-        "name": "🧭 اتجاه",
-        "min_score": 6,
+        "name": "🧭 اتجاه 5د",
+        "min_score": 7,
+        "score_margin": 2,
         "w_mtf_align": 4,
         "w_mtf_single": 2,
         "w_ema": 3,
@@ -61,8 +63,8 @@ STRATEGY_PROFILES = {
         "w_adx": 2,
         "w_candle": 2,
         "w_structure": 2,
-        "max_live_diff_atr": 0.75,
-        "max_ext_ema9_atr": 1.45,
+        "max_live_diff_atr": 0.65,
+        "max_ext_ema9_atr": 1.35,
         "block_opposite_15m": True,
         "require_15m_align": True,
     },
@@ -162,8 +164,8 @@ INTERVAL_LABELS = {
 }
 
 EXPIRIES = [
-    ("دقيقة واحدة", "1min"),
     ("5 دقائق", "5min"),
+    ("دقيقة واحدة", "1min"),
     ("15 دقيقة", "15min"),
 ]
 
@@ -230,7 +232,7 @@ def init_db():
 
 
 def save_signal(symbol, expiry, direction, price, score, expiry_seconds=None):
-    sec = expiry_seconds if expiry_seconds is not None else SECONDS.get(expiry, 60)
+    sec = expiry_seconds if expiry_seconds is not None else SECONDS.get(expiry, 300)
     with closing(db_connect()) as con, con:
         cur = con.execute("""
             INSERT INTO signals
@@ -667,7 +669,6 @@ def candle_anatomy(candles, atr_val):
     swing_high = max(c["high"] for c in recent_slice)
     swing_low = min(c["low"] for c in recent_slice)
 
-    # كسر كاذب ثم استعادة (Liquidity Sweep + Reclaim)
     bull_sweep_reclaim = (
         curr["low"] < swing_low
         and curr["close"] > swing_low
@@ -699,7 +700,7 @@ def candle_anatomy(candles, atr_val):
     }
 
 # =========================================================
-# 8) محرك التحليل المزدوج المرن والدقيق + ترشيح 30ث/45ث
+# 8) محرك التحليل المزدوج + قفل اتجاه فريم 5د
 # =========================================================
 
 def get_profile(interval):
@@ -746,9 +747,10 @@ def quick_rank_key(item):
     )
 
 
-def analyze(symbol, interval, include_15m=True):
+def analyze(symbol, interval="5min", include_15m=True):
     profile = get_profile(interval)
     min_score = profile["min_score"]
+    score_margin = profile.get("score_margin", 2)
 
     candles = get_candles(symbol, interval, limit=250)
     c5 = get_candles(symbol, "5min", limit=250) if interval != "5min" else candles
@@ -794,7 +796,6 @@ def analyze(symbol, interval, include_15m=True):
     notes = []
     hard_blockers = []
 
-    # 1) الفريمات الكبرى
     if include_15m:
         if t5 == "UP" and t15 == "UP":
             buy_pts += profile["w_mtf_align"]
@@ -821,7 +822,6 @@ def analyze(symbol, interval, include_15m=True):
             sell_pts += profile["w_mtf_single"]
             reasons_down.append("فريم 5د هابط")
 
-    # 2) ترتيب المتوسطات وميلها
     ema_up = (
         e9[-1] is not None and e21[-1] is not None and e50[-1] is not None
         and e9[-1] > e21[-1] > e50[-1]
@@ -830,7 +830,6 @@ def analyze(symbol, interval, include_15m=True):
         e9[-1] is not None and e21[-1] is not None and e50[-1] is not None
         and e9[-1] < e21[-1] < e50[-1]
     )
-
     ema9_slope = (e9[-1] - e9[-3]) if (e9[-1] is not None and e9[-3] is not None) else 0.0
 
     if ema_up:
@@ -844,7 +843,6 @@ def analyze(symbol, interval, include_15m=True):
         if ema9_slope < 0:
             sell_pts += 1
 
-    # 3) الزخم RSI
     if 50 <= r <= 68:
         buy_pts += profile["w_rsi"]
         reasons_up.append(f"زخم صاعد جيد RSI={r:.1f}")
@@ -859,20 +857,18 @@ def analyze(symbol, interval, include_15m=True):
         sell_penalties += 1
         notes.append(f"امتداد بيعي مرتفع RSI={r:.1f}")
 
-    # 4) قوة الاتجاه ADX
-    if 16 <= dx <= 38:
+    if 18 <= dx <= 38:
         buy_pts += profile["w_adx"]
         sell_pts += profile["w_adx"]
         reasons_up.append(f"قوة اتجاه مناسبة ADX={dx:.1f}")
         reasons_down.append(f"قوة اتجاه مناسبة ADX={dx:.1f}")
     elif dx > 38:
         notes.append(f"زخم حاد جداً؛ راقب التصحيح ADX={dx:.1f}")
-    elif dx < 14:
+    elif dx < 16:
         buy_penalties += 1
         sell_penalties += 1
-        notes.append(f"تذبذب نسبي ADX={dx:.1f}")
+        notes.append(f"سوق عرضي/تذبذب ADX={dx:.1f}")
 
-    # 5) تشريح الشمعة والابتلاع والرفض والسيولة
     bull_candle_ok = (
         (current["close"] > current["open"] and body_ratio >= 0.35 and anatomy["close_pos"] >= 0.58)
         or anatomy["bull_engulf"]
@@ -916,15 +912,13 @@ def analyze(symbol, interval, include_15m=True):
         sell_penalties += 1
         notes.append("ظل سفلي طويل يشير لضغط شرائي")
 
-    # 6) هيكل السوق (قرب القمم/القيعان)
     if anatomy["near_resistance"]:
         buy_penalties += 1
         notes.append("السعر قريب من مقاومة لحظية")
     if anatomy["near_support"]:
         sell_penalties += 1
-        notes.append("السعر قريب من دعم لحظي")
+        notes.append("السعر قريب من دعم لحظية")
 
-    # 7) الشموع المتتالية والانعكاس السابق
     if consec_up >= 4:
         buy_penalties += 1
         notes.append(f"سبقتها {consec_up} شموع صاعدة متتالية")
@@ -937,7 +931,6 @@ def analyze(symbol, interval, include_15m=True):
     if prev["close"] < prev["open"] and current["close"] > current["open"]:
         sell_penalties += 1
 
-    # 8) شمعة انفجارية أو امتداد مفرط عن EMA9
     if candle_range > a * 2.4:
         hard_blockers.append("مدى الشمعة انفجاري جداً مقارنة بـ ATR")
     elif candle_range > a * 1.75:
@@ -950,7 +943,6 @@ def analyze(symbol, interval, include_15m=True):
         sell_penalties += 1
         notes.append("السعر ممتد بعيداً عن EMA9")
 
-    # 9) السعر اللحظي وموقعه من إغلاق الشمعة
     live_price = get_price(symbol)
     live_diff_atr = (live_price - current["close"]) / a
 
@@ -964,7 +956,7 @@ def analyze(symbol, interval, include_15m=True):
         notes.append("ارتداد لحظي مقابل الهبوط")
 
     candle_start, elapsed, remaining = candle_clock(interval)
-    if elapsed > SECONDS[interval] * 0.88:
+    if elapsed > SECONDS[interval] * 0.85:
         buy_penalties += 1
         sell_penalties += 1
         notes.append("الشمعة الحالية تقترب من الإغلاق")
@@ -972,29 +964,33 @@ def analyze(symbol, interval, include_15m=True):
     net_up = buy_pts - buy_penalties
     net_down = sell_pts - sell_penalties
 
+    e21_val = e21[-1] if e21[-1] is not None else current["close"]
+    price_above_e21 = live_price >= e21_val
+    price_below_e21 = live_price <= e21_val
+
+    htf_blocks_buy = (t5 == "DOWN") or (include_15m and t15 == "DOWN")
+    htf_blocks_sell = (t5 == "UP") or (include_15m and t15 == "UP")
+
     direction = "WAIT"
     net_score = 0
     reasons = []
 
-    opposite_15m_buy = include_15m and profile["block_opposite_15m"] and t15 == "DOWN"
-    opposite_15m_sell = include_15m and profile["block_opposite_15m"] and t15 == "UP"
-
     can_buy = (
         not hard_blockers
-        and not opposite_15m_buy
-        and not (include_15m and t5 == "DOWN" and t15 == "DOWN")
-        and r <= 73
+        and not htf_blocks_buy
+        and price_above_e21
+        and r <= 70
         and net_up >= min_score
-        and net_up > net_down
+        and (net_up - net_down) >= score_margin
     )
 
     can_sell = (
         not hard_blockers
-        and not opposite_15m_sell
-        and not (include_15m and t5 == "UP" and t15 == "UP")
-        and r >= 27
+        and not htf_blocks_sell
+        and price_below_e21
+        and r >= 30
         and net_down >= min_score
-        and net_down > net_up
+        and (net_down - net_up) >= score_margin
     )
 
     if can_buy:
@@ -1008,10 +1004,16 @@ def analyze(symbol, interval, include_15m=True):
 
     blockers = list(hard_blockers)
     if direction == "WAIT":
-        if opposite_15m_buy and net_up >= min_score:
-            blockers.append("فريم 15د هابط؛ يُمنع الشراء المعاكس")
-        if opposite_15m_sell and net_down >= min_score:
-            blockers.append("فريم 15د صاعد؛ يُمنع البيع المعاكس")
+        if htf_blocks_buy and net_up >= min_score:
+            blockers.append("الاتجاه الأكبر (5د/15د) هابط؛ يُمنع الشراء المعاكس")
+        if htf_blocks_sell and net_down >= min_score:
+            blockers.append("الاتجاه الأكبر (5د/15د) صاعد؛ يُمنع البيع المعاكس")
+        if net_up >= min_score and not price_above_e21:
+            blockers.append("السعر اللحظي تحت EMA21؛ لا تأكيد للشراء")
+        if net_down >= min_score and not price_below_e21:
+            blockers.append("السعر اللحظي فوق EMA21؛ لا تأكيد للبيع")
+        if abs(net_up - net_down) < score_margin and max(net_up, net_down) >= min_score:
+            blockers.append(f"فارق النقاط بين الاتجاهين أقل من ({score_margin})")
         if max(net_up, net_down) < min_score:
             blockers.append(
                 f"صافي النقاط ({max(net_up, net_down)}) أقل من المطلوب ({min_score})"
@@ -1052,16 +1054,17 @@ def analyze(symbol, interval, include_15m=True):
     }
 
 # =========================================================
-# 9) الاختبار التاريخي المتوافق مع الفلاتر
+# 9) الاختبار التاريخي المتوافق مع فريم 5د
 # =========================================================
 
-def backtest(symbol, interval):
+def backtest(symbol, interval="5min"):
     candles = get_candles(symbol, interval, limit=500)
     if len(candles) < 120:
         raise ValueError("لا توجد بيانات كافية للاختبار التاريخي.")
 
     profile = get_profile(interval)
     min_score = profile["min_score"]
+    score_margin = profile.get("score_margin", 2)
     wins = losses = ties = trades = 0
 
     for i in range(100, len(candles) - 1):
@@ -1076,13 +1079,14 @@ def backtest(symbol, interval):
         dx = adx(history)
         curr = history[-1]
         prev = history[-2]
+        t_hist = trend_direction(history)
 
         if a <= 0:
             continue
 
         anatomy = candle_anatomy(history, a)
         rng = anatomy["rng"]
-        if rng <= 0 or rng > a * 2.4 or not (14 <= dx <= 42):
+        if rng <= 0 or rng > a * 2.4 or not (16 <= dx <= 38):
             continue
 
         ema_up = e9[-1] is not None and e21[-1] is not None and e50[-1] is not None and e9[-1] > e21[-1] > e50[-1]
@@ -1099,7 +1103,7 @@ def backtest(symbol, interval):
             buy_pts += profile["w_rsi"]
         if 32 <= r <= 50:
             sell_pts += profile["w_rsi"]
-        if 16 <= dx <= 38:
+        if 18 <= dx <= 38:
             buy_pts += profile["w_adx"]
             sell_pts += profile["w_adx"]
 
@@ -1126,10 +1130,23 @@ def backtest(symbol, interval):
         if prev["close"] < prev["open"] and curr["close"] > curr["open"]:
             sell_pts -= 1
 
+        e21_val = e21[-1] if e21[-1] is not None else curr["close"]
         direction = None
-        if buy_pts >= min_score and buy_pts > sell_pts and r <= 73:
+        if (
+            t_hist != "DOWN"
+            and curr["close"] >= e21_val
+            and r <= 70
+            and buy_pts >= min_score
+            and (buy_pts - sell_pts) >= score_margin
+        ):
             direction = "UP"
-        elif sell_pts >= min_score and sell_pts > buy_pts and r >= 27:
+        elif (
+            t_hist != "UP"
+            and curr["close"] <= e21_val
+            and r >= 30
+            and sell_pts >= min_score
+            and (sell_pts - buy_pts) >= score_margin
+        ):
             direction = "DOWN"
 
         if not direction:
@@ -1214,9 +1231,9 @@ def clock_keyboard(symbol, interval):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "🤖 بوت التحليل المزدوج (فحص يدوي)\n"
-        "⚡ سريع 1 و2 (30ث / 45ث) — 5 أزواج لكل زر، أقصى صفقتين.\n"
-        "🧭 اتجاه (5د و15د) بتشريح متقدم للشموع والسيولة وهيكل السوق.\n\n"
+        "🤖 بوت التحليل المزدوج (فحص يدوي — مضبوط على 5د)\n"
+        "🧭 اتجاه 5د بقفل اتجاه صارم مع 15د وEMA21 وفارق حسم.\n"
+        "⚡ سريع 1 و2 (30ث / 45ث) — 5 أزواج لكل زر، أقصى صفقتين.\n\n"
         "الأوامر: /help",
         reply_markup=main_keyboard()
     )
@@ -1229,7 +1246,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/result ID WIN — تسجيل فوز\n"
         "/result ID LOSS — تسجيل خسارة\n"
         "/result ID TIE — تسجيل تعادل\n"
-        "/backtest EUR/USD 1min — اختبار تاريخي متوافق مع الفلاتر\n"
+        "/backtest EUR/USD 5min — اختبار تاريخي متوافق مع الفلاتر\n"
         "/compare EUR/USD 1.08500 — مقارنة السعر مع EO\n"
         "/timer ID — الوقت المتبقي للصفقة\n\n"
         "الفريمات المتاحة: 1min, 5min, 15min."
@@ -1302,7 +1319,7 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def backtest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(context.args) != 2:
-        await update.effective_message.reply_text("الصيغة: /backtest EUR/USD 1min")
+        await update.effective_message.reply_text("الصيغة: /backtest EUR/USD 5min")
         return
 
     symbol = context.args[0].upper()
@@ -1326,13 +1343,13 @@ async def backtest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(f"تعذر الاختبار: {str(e)[:250]}")
 
 # =========================================================
-# 11) الفحص الجماعي اليدوي + فحص 30ث/45ث (مجموعتان × 5 أزواج)
+# 11) الفحص الجماعي اليدوي + فحص 30ث/45ث
 # =========================================================
 
 async def execute_quick_scan(query, markets, group_title):
     await query.edit_message_text(
         f"⚡ بدأ {group_title} (30ث / 45ث)\n\n"
-        "النطاق: 5 أزواج عملات/متقاطعات (بدون الذهب والفضة والرقمية)\n"
+        "النطاق: 5 أزواج عملات/متقاطعات\n"
         "الحد الأقصى للإرسال: أفضل صفقتين\n"
         "⏳ يجري جمع وترتيب الفرص..."
     )
@@ -1343,7 +1360,7 @@ async def execute_quick_scan(query, markets, group_title):
     for name, symbol in markets:
         for interval in ("1min", "5min"):
             try:
-                res = await asyncio.to_thread(analyze, symbol, interval, False)
+                res = await asyncio.to_thread(analyze, symbol, interval, True)
                 if res["direction"] not in ("UP", "DOWN"):
                     continue
 
@@ -1609,7 +1626,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not row:
             return
 
-        expiry_sec = row[8] or SECONDS.get(row[2], 60)
+        expiry_sec = row[8] or SECONDS.get(row[2], 300)
         now_sa = datetime.now(SAUDI_TZ).strftime("%H:%M:%S")
         duration_label = QUICK_EXPIRIES[row[2]][0] if row[2] in QUICK_EXPIRIES else INTERVAL_LABELS.get(row[2], row[2])
 
@@ -1724,7 +1741,7 @@ async def timer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.effective_message.reply_text("لم يبدأ عداد الصفقة. اضغط «بدأت الصفقة الآن».")
             return
 
-        duration = row[8] or SECONDS.get(row[2], 60)
+        duration = row[8] or SECONDS.get(row[2], 300)
         remaining = max(0, int(duration - (time.time() - started)))
 
         await update.effective_message.reply_text(
@@ -1759,7 +1776,7 @@ def main():
     app.add_handler(CallbackQueryHandler(buttons))
     app.add_error_handler(error_handler)
 
-    logger.info("Dual-Profile EO Signal Bot started (manual scan mode).")
+    logger.info("Dual-Profile EO Signal Bot started (5min tuned).")
     app.run_polling(drop_pending_updates=True)
 
 
