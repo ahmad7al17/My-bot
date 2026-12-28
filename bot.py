@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import math
 import sqlite3
@@ -13,7 +14,8 @@ import requests
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder, CommandHandler,
-    CallbackQueryHandler, ContextTypes
+    CallbackQueryHandler, MessageHandler,
+    ContextTypes, filters
 )
 
 # =========================================================
@@ -22,6 +24,7 @@ from telegram.ext import (
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
+OCR_SPACE_API_KEY = os.getenv("OCR_SPACE_API_KEY", "").strip()
 
 if not BOT_TOKEN:
     raise RuntimeError("أضف BOT_TOKEN إلى Environment Variables في Render.")
@@ -33,6 +36,7 @@ DB_PATH = os.getenv("DB_PATH", "trading_signals.db")
 CACHE_TTL = 45
 PRICE_CACHE_TTL = 15
 QUICK_VALIDITY_SEC = 60
+MAX_CHART_DIFF_PCT = float(os.getenv("MAX_CHART_DIFF_PCT", "0.15"))
 SAUDI_TZ = timezone(timedelta(hours=3))
 
 STRATEGY_PROFILES = {
@@ -796,6 +800,9 @@ def analyze(symbol, interval="5min", include_15m=True):
     notes = []
     hard_blockers = []
 
+    if dx > 45:
+        hard_blockers.append(f"الزخم حاد جداً (ADX={dx:.1f})؛ يُمنع الدخول المتأخر")
+
     if include_15m:
         if t5 == "UP" and t15 == "UP":
             buy_pts += profile["w_mtf_align"]
@@ -912,12 +919,20 @@ def analyze(symbol, interval="5min", include_15m=True):
         sell_penalties += 1
         notes.append("ظل سفلي طويل يشير لضغط شرائي")
 
+    if anatomy["bull_rejection"] or anatomy["bull_sweep_reclaim"]:
+        sell_penalties += 3
+        notes.append("رفض/استعادة شرائية قوية تضعف البيع")
+
+    if anatomy["bear_rejection"] or anatomy["bear_sweep_reclaim"]:
+        buy_penalties += 3
+        notes.append("رفض/استعادة بيعية قوية تضعف الشراء")
+
     if anatomy["near_resistance"]:
         buy_penalties += 1
         notes.append("السعر قريب من مقاومة لحظية")
     if anatomy["near_support"]:
         sell_penalties += 1
-        notes.append("السعر قريب من دعم لحظية")
+        notes.append("السعر قريب من دعم لحظي")
 
     if consec_up >= 4:
         buy_penalties += 1
@@ -1024,6 +1039,13 @@ def analyze(symbol, interval="5min", include_15m=True):
         current, a, live_price, dx
     )
 
+    if direction == "UP":
+        ema_order_text = "9 > 21 > 50" if ema_up else "غير مكتمل للصعود"
+    elif direction == "DOWN":
+        ema_order_text = "9 < 21 < 50" if ema_down else "غير مكتمل للهبوط"
+    else:
+        ema_order_text = "9 > 21 > 50" if ema_up else ("9 < 21 < 50" if ema_down else "غير مرتب")
+
     return {
         "direction": direction,
         "style_label": profile["name"],
@@ -1035,7 +1057,7 @@ def analyze(symbol, interval="5min", include_15m=True):
         "atr": a,
         "trend5": t5,
         "trend15": t15,
-        "ema_order": "9 > 21 > 50" if ema_up else ("9 < 21 < 50" if ema_down else "غير مرتب"),
+        "ema_order": ema_order_text,
         "buy_score": net_up,
         "sell_score": net_down,
         "score": net_score,
@@ -1081,7 +1103,7 @@ def backtest(symbol, interval="5min"):
         prev = history[-2]
         t_hist = trend_direction(history)
 
-        if a <= 0:
+        if a <= 0 or dx > 45:
             continue
 
         anatomy = candle_anatomy(history, a)
@@ -1121,6 +1143,10 @@ def backtest(symbol, interval="5min"):
         if bear_ok:
             sell_pts += profile["w_candle"] + (profile["w_structure"] if anatomy["bear_sweep_reclaim"] else 0)
 
+        if anatomy["bull_rejection"] or anatomy["bull_sweep_reclaim"]:
+            sell_pts -= 3
+        if anatomy["bear_rejection"] or anatomy["bear_sweep_reclaim"]:
+            buy_pts -= 3
         if anatomy["near_resistance"]:
             buy_pts -= 1
         if anatomy["near_support"]:
@@ -1171,7 +1197,165 @@ def backtest(symbol, interval="5min"):
     }
 
 # =========================================================
-# 10) واجهة تيليجرام والأزرار
+# 10) قراءة الصور (OCR) ومقارنة السعر والفريم
+# =========================================================
+
+def extract_text_from_image_bytes(img_bytes: bytes) -> str:
+    if not OCR_SPACE_API_KEY:
+        return ""
+    try:
+        resp = HTTP_SESSION.post(
+            "https://api.ocr.space/parse/image",
+            files={"file": ("chart.png", img_bytes)},
+            data={
+                "apikey": OCR_SPACE_API_KEY,
+                "language": "eng",
+                "isOverlayRequired": False,
+                "OCREngine": 2,
+            },
+            timeout=20,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        parsed = payload.get("ParsedResults") or []
+        if not parsed:
+            return ""
+        return (parsed[0].get("ParsedText") or "").strip()
+    except Exception as e:
+        logger.warning("OCR failed: %s", e)
+        return ""
+
+
+def parse_timeframe_from_text(text: str):
+    t = text.lower()
+    if re.search(r"\b(15m|15min|m15)\b", t) or "15د" in t:
+        return "15min"
+    if re.search(r"\b(5m|5min|m5)\b", t) or "5د" in t:
+        return "5min"
+    if re.search(r"\b(1m|1min|m1)\b", t) or "1د" in t:
+        return "1min"
+    return None
+
+
+def parse_price_from_text(text: str, reference_price=None):
+    candidates = []
+    for raw in re.findall(r"\b\d{1,6}(?:[.,]\d{1,6})\b", text):
+        try:
+            val = float(raw.replace(",", "."))
+            if math.isfinite(val) and val > 0:
+                candidates.append(val)
+        except ValueError:
+            continue
+
+    if not candidates:
+        return None
+
+    if reference_price and reference_price > 0:
+        near = [
+            v for v in candidates
+            if abs(v - reference_price) / reference_price <= 0.05
+        ]
+        if near:
+            return min(near, key=lambda v: abs(v - reference_price))
+
+    return candidates[0]
+
+
+def detect_symbol_from_text(text: str) -> str:
+    upper = text.upper()
+    for _, sym in MARKETS:
+        if sym.upper() in upper or sym.replace("/", "") in upper:
+            return sym
+    if "XAU" in upper or "GOLD" in upper:
+        return "XAU/USD"
+    if "XAG" in upper or "SILVER" in upper:
+        return "XAG/USD"
+    return "EUR/JPY"
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg or not msg.photo:
+        return
+
+    if not OCR_SPACE_API_KEY:
+        await msg.reply_text(
+            "⚠️ لم يتم ضبط OCR_SPACE_API_KEY في متغيرات البيئة (Render).\n"
+            "أضف المفتاح لتفعيل قراءة السعر والفريم تلقائياً من الصور، أو استخدم /compare للمقارنة اليدوية."
+        )
+        return
+
+    status_msg = await msg.reply_text("🖼️ جاري قراءة السعر والفريم من الصورة ومقارنتهما...")
+
+    try:
+        photo = msg.photo[-1]
+        tg_file = await photo.get_file()
+        img_bytes = bytes(await tg_file.download_as_bytearray())
+
+        ocr_text = await asyncio.to_thread(extract_text_from_image_bytes, img_bytes)
+        if not ocr_text:
+            await status_msg.edit_text("❌ تعذر استخراج نص واضح من الصورة. جرّب لقطة أقرب لمنطقة السعر والفريم.")
+            return
+
+        symbol = detect_symbol_from_text(ocr_text)
+        interval = parse_timeframe_from_text(ocr_text) or "5min"
+
+        market_price = await asyncio.to_thread(get_price, symbol)
+        chart_price = parse_price_from_text(ocr_text, reference_price=market_price)
+
+        if chart_price is None:
+            await status_msg.edit_text(
+                f"⚠️ تم التعرف على السوق ({symbol}) والفريم ({INTERVAL_LABELS[interval]})، "
+                "لكن لم يظهر سعر رقمي واضح في الصورة للمقارنة."
+            )
+            return
+
+        diff = market_price - chart_price
+        pct_diff = abs(diff) / chart_price * 100.0
+
+        if pct_diff > MAX_CHART_DIFF_PCT:
+            await status_msg.edit_text(
+                f"🛑 تم إيقاف الإشارة بسبب فرق السعر\n\n"
+                f"السوق: {symbol} | الفريم: {INTERVAL_LABELS[interval]}\n"
+                f"سعر الصورة: {chart_price:.8g}\n"
+                f"سعر المزود: {market_price:.8g}\n"
+                f"الفرق النسبي: {pct_diff:.4f}% (الحد: {MAX_CHART_DIFF_PCT:.4f}%)\n\n"
+                "لا يُنصح بإرسال إشارة دخول عند وجود فجوة سعرية كبيرة."
+            )
+            return
+
+        res = await asyncio.to_thread(analyze, symbol, interval, True)
+        if res["direction"] == "WAIT":
+            blockers_txt = "\n".join("• " + x for x in (res["blockers"] or ["الشروط غير مكتملة"]))
+            await status_msg.edit_text(
+                f"⚪ انتظار بعد مطابقة الصورة\n\n"
+                f"السوق: {symbol} | الفريم: {INTERVAL_LABELS[interval]}\n"
+                f"سعر الصورة: {chart_price:.8g} | المزود: {market_price:.8g}\n"
+                f"الفرق النسبي: {pct_diff:.4f}%\n\n"
+                f"{blockers_txt}"
+            )
+            return
+
+        sid = await asyncio.to_thread(
+            save_signal, symbol, interval, res["direction"], market_price, res["score"]
+        )
+        direction_text = "🟢 إشارة صعود" if res["direction"] == "UP" else "🔴 إشارة هبوط"
+
+        await status_msg.edit_text(
+            f"{direction_text} | {res['style_label']} (مطابق للصورة)\n"
+            f"السوق: {symbol} | الفريم: {INTERVAL_LABELS[interval]}\n"
+            f"سعر الصورة: {chart_price:.8g} | المزود: {market_price:.8g}\n"
+            f"الفرق النسبي: {pct_diff:.4f}%\n"
+            f"جودة الفرصة: {res['quality']} ({res['score']} نقاط)\n"
+            f"رقم الإشارة: {sid}",
+            reply_markup=signal_keyboard(sid, symbol, interval)
+        )
+    except Exception as e:
+        logger.exception("Photo handling failed")
+        await status_msg.edit_text(f"❌ تعذر معالجة الصورة: {str(e)[:250]}")
+
+# =========================================================
+# 11) واجهة تيليجرام والأزرار
 # =========================================================
 
 def main_keyboard():
@@ -1233,7 +1417,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "🤖 بوت التحليل المزدوج (فحص يدوي — مضبوط على 5د)\n"
         "🧭 اتجاه 5د بقفل اتجاه صارم مع 15د وEMA21 وفارق حسم.\n"
-        "⚡ سريع 1 و2 (30ث / 45ث) — 5 أزواج لكل زر، أقصى صفقتين.\n\n"
+        "🖼️ يمكنك إرسال لقطة شاشة لمقارنة السعر والفريم قبل الإشارة.\n\n"
         "الأوامر: /help",
         reply_markup=main_keyboard()
     )
@@ -1343,7 +1527,7 @@ async def backtest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(f"تعذر الاختبار: {str(e)[:250]}")
 
 # =========================================================
-# 11) الفحص الجماعي اليدوي + فحص 30ث/45ث
+# 12) الفحص الجماعي اليدوي + فحص 30ث/45ث
 # =========================================================
 
 async def execute_quick_scan(query, markets, group_title):
@@ -1531,7 +1715,7 @@ async def execute_scan(query, markets, intervals, group_title):
             logger.error("Could not send signal message: %s", e)
 
 # =========================================================
-# 12) معالجة أزرار تيليجرام
+# 13) معالجة أزرار تيليجرام
 # =========================================================
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1721,7 +1905,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 # =========================================================
-# 13) عداد انتهاء الصفقة
+# 14) عداد انتهاء الصفقة
 # =========================================================
 
 async def timer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1759,7 +1943,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Telegram update error", exc_info=context.error)
 
 # =========================================================
-# 14) تشغيل البوت
+# 15) تشغيل البوت
 # =========================================================
 
 def main():
@@ -1773,10 +1957,11 @@ def main():
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("backtest", backtest_cmd))
     app.add_handler(CommandHandler("timer", timer_cmd))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(CallbackQueryHandler(buttons))
     app.add_error_handler(error_handler)
 
-    logger.info("Dual-Profile EO Signal Bot started (5min tuned).")
+    logger.info("Dual-Profile EO Signal Bot started (5min tuned + photo OCR).")
     app.run_polling(drop_pending_updates=True)
 
 
